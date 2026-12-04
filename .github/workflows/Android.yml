@@ -952,6 +952,149 @@ jobs:
           }
           EOF
 
+      - name: Fire-look and Vista launcher
+        run: |
+          A=apk/app/src/main/java/org/quake3e/android
+
+          python3 - <<'PY'
+          import re
+          p = 'apk/app/src/main/java/org/quake3e/android/TouchPad.java'
+          s = open(p).read()
+
+          def sub(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+
+          sub("private float lastX, lastY, accX, accY;",
+              "private float lastX, lastY, accX, accY;\n    private float fLastX, fLastY;")
+
+          s, n = re.subn(r"b\.pointer = id;(\s*)press\(b\);",
+              r"b.pointer = id;\1if (b.key == 0) { fLastX = x; fLastY = y; }\1press(b);", s)
+          assert n == 1
+
+          sub("private void move(int id, float x, float y) {",
+          """private void look(float dx, float dy) {
+                  accX += dx * SENS;
+                  accY += dy * SENS;
+                  int ix = (int) accX;
+                  int iy = (int) accY;
+                  if (ix != 0 || iy != 0) {
+                      accX -= ix;
+                      accY -= iy;
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, ix, iy, true);
+                  }
+              }
+
+              private void move(int id, float x, float y) {
+                  for (Btn b : btns) {
+                      if (b.pointer == id && b.key == 0) {
+                          look(x - fLastX, y - fLastY);
+                          fLastX = x;
+                          fLastY = y;
+                          return;
+                      }
+                  }""")
+          open(p, 'w').write(s)
+
+          p = 'apk/app/src/main/java/org/quake3e/android/SetupActivity.java'
+          s = open(p).read()
+          sub("setContentView(root);",
+              "setContentView(root);\n        Vista.apply(this, root, btnPlay, btnCopy, btnLog, status);")
+          open(p, 'w').write(s)
+          print("patched")
+          PY
+
+          cat > $A/Vista.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.content.Context;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.LayerDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class Vista {
+              private static GradientDrawable g(int top, int bot, float r, int stroke, float dp) {
+                  GradientDrawable d = new GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM, new int[] { top, bot });
+                  d.setCornerRadius(r);
+                  d.setStroke(Math.max(1, (int) dp), stroke);
+                  return d;
+              }
+
+              private static Drawable glossy(int mid, int bot, int stroke, float dp) {
+                  float r = 6 * dp;
+                  GradientDrawable base = g(mid, bot, r, stroke, dp);
+                  GradientDrawable gloss = new GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM, new int[] { 0xB0FFFFFF, 0x30FFFFFF });
+                  gloss.setCornerRadii(new float[] { r, r, r, r, 0, 0, 0, 0 });
+                  LayerDrawable ld = new LayerDrawable(new Drawable[] { base, gloss });
+                  ld.setLayerGravity(1, Gravity.TOP | Gravity.FILL_HORIZONTAL);
+                  ld.setLayerHeight(1, (int) (22 * dp));
+                  ld.setLayerInset(1, (int) dp, (int) dp, (int) dp, 0);
+                  return ld;
+              }
+
+              private static void style(Button b, int mid, int bot, int stroke, float dp) {
+                  StateListDrawable s = new StateListDrawable();
+                  s.addState(new int[] { -android.R.attr.state_enabled },
+                      glossy(0xFF9AA5B1, 0xFF6E7A87, 0xFF55606B, dp));
+                  s.addState(new int[] { android.R.attr.state_pressed },
+                      glossy(0xFF7FE0FF, 0xFF1E90D6, 0xFF9FEFFF, dp));
+                  s.addState(new int[] {}, glossy(mid, bot, stroke, dp));
+
+                  b.setBackground(s);
+                  b.setStateListAnimator(null);
+                  b.setAllCaps(false);
+                  b.setTextColor(0xFFFFFFFF);
+                  b.setTextSize(16);
+                  b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  b.setShadowLayer(2 * dp, 0, dp, 0xAA000000);
+                  b.setMinHeight((int) (48 * dp));
+
+                  ViewGroup.LayoutParams lp = b.getLayoutParams();
+                  if (lp instanceof LinearLayout.LayoutParams) {
+                      ((LinearLayout.LayoutParams) lp).setMargins(0, 0, 0, (int) (8 * dp));
+                  }
+              }
+
+              static void apply(Context c, LinearLayout root, Button play,
+                                Button copy, Button log, TextView status) {
+                  float dp = c.getResources().getDisplayMetrics().density;
+
+                  root.setBackground(new GradientDrawable(
+                      GradientDrawable.Orientation.TL_BR,
+                      new int[] { 0xFF0A3A78, 0xFF2F8AD0, 0xFF9AD8F5 }));
+
+                  TextView title = new TextView(c);
+                  title.setText("Quake3e");
+                  title.setTextColor(0xFFFFFFFF);
+                  title.setTextSize(24);
+                  title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+                  title.setShadowLayer(4 * dp, 0, dp, 0xFF0A2A4A);
+                  title.setPadding(0, 0, 0, (int) (8 * dp));
+                  root.addView(title, 0);
+
+                  style(play, 0xFF6FDB6F, 0xFF1F8F2F, 0xFF0F4D18, dp);
+                  style(copy, 0xFF6FB6F0, 0xFF1F6FB8, 0xFF0F3F7A, dp);
+                  style(log,  0xFF6FB6F0, 0xFF1F6FB8, 0xFF0F3F7A, dp);
+
+                  status.setTextColor(0xFF10243E);
+                  status.setPadding((int) (12 * dp), (int) (8 * dp), (int) (12 * dp), (int) (8 * dp));
+                  ((View) status.getParent()).setBackground(
+                      g(0xCCFFFFFF, 0x88E6F4FF, 8 * dp, 0xDDFFFFFF, dp));
+              }
+          }
+          EOF
+
       - name: Gradle build
         run: |
           cd apk
