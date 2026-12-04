@@ -56,6 +56,8 @@ jobs:
           cp libmain.so $A/jniLibs/arm64-v8a/
           cp sdlbuild/*.so $A/jniLibs/arm64-v8a/
           cp SDL-release-2.28.5/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
+          sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 32L * 1024 * 1024)/' $A/java/org/libsdl/app/SDLActivity.java
+          grep -n "SDLThread\", 32L" $A/java/org/libsdl/app/SDLActivity.java
 
           cat > apk/settings.gradle <<'EOF'
           pluginManagement {
@@ -103,50 +105,598 @@ jobs:
               <uses-permission android:name="android.permission.VIBRATE"/>
               <application android:label="Quake3e" android:allowBackup="false"
                   android:extractNativeLibs="true">
-                  <activity android:name="org.quake3e.android.Q3Activity"
+                  <activity android:name="org.quake3e.android.SetupActivity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="sensorLandscape"
-                      android:launchMode="singleInstance"
-                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation">
+                      android:theme="@android:style/Theme.Material.NoActionBar">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <activity android:name="org.quake3e.android.Q3Activity"
+                      android:exported="false"
+                      android:label="Quake3e"
+                      android:screenOrientation="sensorLandscape"
+                      android:launchMode="singleInstance"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
               </application>
           </manifest>
+          EOF
+
+          cat > $A/java/org/quake3e/android/SetupActivity.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.util.ArrayList;
+
+          public class SetupActivity extends Activity {
+              private static final int REQ_PICK = 1;
+              private TextView status;
+              private Button btnPlay, btnCopy, btnLog;
+              private volatile boolean busy = false;
+
+              static File dataDir(Activity a) {
+                  File d = a.getExternalFilesDir(null);
+                  return d != null ? d : a.getFilesDir();
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  float dp = getResources().getDisplayMetrics().density;
+                  int pad = (int) (16 * dp);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  btnPlay = new Button(this);
+                  btnPlay.setText("GRAJ");
+                  btnPlay.setOnClickListener(v -> startActivity(new Intent(this, Q3Activity.class)));
+
+                  btnCopy = new Button(this);
+                  btnCopy.setText("Kopiuj pliki gry (.pk3)");
+                  btnCopy.setOnClickListener(v -> pickFiles());
+
+                  btnLog = new Button(this);
+                  btnLog.setText("Wyślij logi");
+                  btnLog.setOnClickListener(v -> shareLogs());
+
+                  status = new TextView(this);
+                  status.setTextSize(15);
+                  status.setPadding(0, pad, 0, 0);
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(status);
+
+                  root.addView(btnPlay);
+                  root.addView(btnCopy);
+                  root.addView(btnLog);
+                  root.addView(sv);
+                  setContentView(root);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh(null);
+              }
+
+              private void refresh(String extra) {
+                  File dir = new File(dataDir(this), "baseq3");
+                  dir.mkdirs();
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("Folder gry:\n").append(dir.getAbsolutePath()).append("\n\n");
+                  File[] fs = dir.listFiles();
+                  boolean pak0 = false;
+                  if (fs != null) {
+                      for (File f : fs) {
+                          if (f.getName().endsWith(".pk3")) {
+                              sb.append(f.getName()).append("  ").append(f.length() / 1048576).append(" MB\n");
+                              if (f.getName().equals("pak0.pk3") && f.length() > 0) pak0 = true;
+                          }
+                      }
+                  }
+                  if (!pak0) sb.append("\nBrak pak0.pk3. Użyj przycisku Kopiuj pliki gry.\n");
+                  if (extra != null) sb.append("\n").append(extra);
+                  status.setText(sb.toString());
+                  btnPlay.setEnabled(pak0 && !busy);
+                  btnCopy.setEnabled(!busy);
+              }
+
+              private void pickFiles() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ_PICK);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != REQ_PICK || res != RESULT_OK || data == null) return;
+                  ArrayList<Uri> uris = new ArrayList<>();
+                  ClipData cd = data.getClipData();
+                  if (cd != null) {
+                      for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
+                  } else if (data.getData() != null) {
+                      uris.add(data.getData());
+                  }
+                  if (!uris.isEmpty()) copyFiles(uris);
+              }
+
+              private String nameOf(Uri u) {
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(u, null, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (i >= 0) return c.getString(i);
+                      }
+                  } catch (Exception e) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return u.getLastPathSegment();
+              }
+
+              private void copyFiles(final ArrayList<Uri> uris) {
+                  busy = true;
+                  refresh("Kopiuję...");
+                  new Thread(() -> {
+                      File dir = new File(dataDir(this), "baseq3");
+                      dir.mkdirs();
+                      String result = "Gotowe.";
+                      try {
+                          int n = 0;
+                          for (Uri u : uris) {
+                              String name = nameOf(u);
+                              if (name == null) continue;
+                              name = name.toLowerCase().replaceAll("[^a-z0-9._-]", "_");
+                              n++;
+                              final String msg = "Kopiuję " + n + "/" + uris.size() + ": " + name;
+                              runOnUiThread(() -> status.setText(msg));
+                              InputStream in = getContentResolver().openInputStream(u);
+                              OutputStream out = new FileOutputStream(new File(dir, name));
+                              byte[] buf = new byte[1 << 20];
+                              int r;
+                              long total = 0;
+                              long lastUi = 0;
+                              while ((r = in.read(buf)) > 0) {
+                                  out.write(buf, 0, r);
+                                  total += r;
+                                  if (total - lastUi > (20L << 20)) {
+                                      lastUi = total;
+                                      final String m2 = msg + "  " + (total >> 20) + " MB";
+                                      runOnUiThread(() -> status.setText(m2));
+                                  }
+                              }
+                              out.close();
+                              in.close();
+                          }
+                      } catch (Exception e) {
+                          result = "Błąd kopiowania: " + e;
+                      }
+                      final String res = result;
+                      busy = false;
+                      runOnUiThread(() -> refresh(res));
+                  }).start();
+              }
+
+              private static String tail(File f, int max) {
+                  try {
+                      if (!f.exists()) return "(brak pliku)\n";
+                      RandomAccessFile r = new RandomAccessFile(f, "r");
+                      long len = r.length();
+                      long start = Math.max(0, len - max);
+                      r.seek(start);
+                      byte[] b = new byte[(int) (len - start)];
+                      r.readFully(b);
+                      r.close();
+                      return new String(b, "UTF-8");
+                  } catch (Exception e) {
+                      return "(błąd: " + e + ")\n";
+                  }
+              }
+
+              private static String logcat(int max) {
+                  try {
+                      Process p = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "2000" });
+                      BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line).append('\n');
+                          if (sb.length() > 400000) sb.delete(0, 100000);
+                      }
+                      if (sb.length() > max) sb.delete(0, sb.length() - max);
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return "(błąd logcat: " + e + ")\n";
+                  }
+              }
+
+              private void shareLogs() {
+                  btnLog.setEnabled(false);
+                  new Thread(() -> {
+                      File d = dataDir(this);
+                      StringBuilder sb = new StringBuilder();
+                      sb.append("== stdout.log ==\n").append(tail(new File(d, "stdout.log"), 40000));
+                      sb.append("\n== qconsole.log ==\n");
+                      File q = new File(d, "baseq3/qconsole.log");
+                      if (!q.exists()) q = new File(d, "qconsole.log");
+                      sb.append(tail(q, 60000));
+                      sb.append("\n== logcat ==\n").append(logcat(50000));
+                      final String text = sb.toString();
+                      runOnUiThread(() -> {
+                          btnLog.setEnabled(true);
+                          Intent s = new Intent(Intent.ACTION_SEND);
+                          s.setType("text/plain");
+                          s.putExtra(Intent.EXTRA_SUBJECT, "Quake3e log");
+                          s.putExtra(Intent.EXTRA_TEXT, text);
+                          startActivity(Intent.createChooser(s, "Wyślij logi"));
+                      });
+                  }).start();
+              }
+          }
+          EOF
+
+          cat > $A/java/org/quake3e/android/TouchPad.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+
+          import org.libsdl.app.SDLActivity;
+
+          public class TouchPad extends View {
+              public interface Listener {
+                  void onEsc();
+              }
+
+              private static final float SENS = 2.0f;
+              private static final int[] KC = {
+                  KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D
+              };
+
+              private static class Btn {
+                  final String label;
+                  final int key; // android keycode, 0 = left mouse button
+                  final float cx, cy, r;
+                  int pointer = -1;
+
+                  Btn(String label, int key, float cx, float cy, float r) {
+                      this.label = label;
+                      this.key = key;
+                      this.cx = cx;
+                      this.cy = cy;
+                      this.r = r;
+                  }
+              }
+
+              private final float dp;
+              private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private Btn[] btns = new Btn[0];
+              private Listener listener;
+
+              private final boolean[] ks = new boolean[4];
+              private int movePtr = -1;
+              private float mx0, my0, mx, my;
+              private int lookPtr = -1;
+              private float lastX, lastY, accX, accY;
+
+              public TouchPad(Context ctx) {
+                  super(ctx);
+                  dp = ctx.getResources().getDisplayMetrics().density;
+                  ring.setStyle(Paint.Style.STROKE);
+                  ring.setStrokeWidth(2 * dp);
+                  ring.setColor(0x66FFFFFF);
+                  text.setColor(0xFFFFFFFF);
+                  text.setTextAlign(Paint.Align.CENTER);
+                  text.setTextSize(13 * dp);
+              }
+
+              public void setListener(Listener l) {
+                  listener = l;
+              }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  float d = dp;
+                  btns = new Btn[] {
+                      new Btn("OGIEŃ", 0, w - 95 * d, h - 95 * d, 55 * d),
+                      new Btn("SKOK", KeyEvent.KEYCODE_SPACE, w - 205 * d, h - 70 * d, 40 * d),
+                      new Btn("KUC", KeyEvent.KEYCODE_C, w - 95 * d, h - 215 * d, 36 * d),
+                      new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET, w - 205 * d, h - 165 * d, 34 * d),
+                      new Btn("BROŃ-", KeyEvent.KEYCODE_LEFT_BRACKET, w - 205 * d, h - 250 * d, 34 * d),
+                      new Btn("TAB", KeyEvent.KEYCODE_TAB, w - 315 * d, h - 70 * d, 30 * d),
+                      new Btn("ESC", KeyEvent.KEYCODE_ESCAPE, w - 45 * d, 45 * d, 28 * d)
+                  };
+              }
+
+              private void press(Btn b) {
+                  if (b.key == 0) {
+                      SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN, 0f, 0f, true);
+                  } else {
+                      SDLActivity.onNativeKeyDown(b.key);
+                  }
+              }
+
+              private void release(Btn b) {
+                  if (b.key == 0) {
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
+                  } else {
+                      SDLActivity.onNativeKeyUp(b.key);
+                      if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) listener.onEsc();
+                  }
+              }
+
+              private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
+                  boolean[] n = { w, a, s, d };
+                  for (int i = 0; i < 4; i++) {
+                      if (n[i] != ks[i]) {
+                          ks[i] = n[i];
+                          if (n[i]) SDLActivity.onNativeKeyDown(KC[i]);
+                          else SDLActivity.onNativeKeyUp(KC[i]);
+                      }
+                  }
+              }
+
+              private void updateMove(float x, float y) {
+                  float max = 60 * dp;
+                  float dead = 16 * dp;
+                  float dx = x - mx0;
+                  float dy = y - my0;
+                  if (dx > max) { mx0 += dx - max; dx = max; }
+                  else if (dx < -max) { mx0 += dx + max; dx = -max; }
+                  if (dy > max) { my0 += dy - max; dy = max; }
+                  else if (dy < -max) { my0 += dy + max; dy = -max; }
+                  mx = mx0 + dx;
+                  my = my0 + dy;
+                  setMoveKeys(dy < -dead, dx < -dead, dy > dead, dx > dead);
+              }
+
+              private void down(int id, float x, float y) {
+                  for (Btn b : btns) {
+                      float ex = x - b.cx;
+                      float ey = y - b.cy;
+                      if (b.pointer < 0 && ex * ex + ey * ey <= b.r * b.r * 1.4f) {
+                          b.pointer = id;
+                          press(b);
+                          return;
+                      }
+                  }
+                  if (x < getWidth() * 0.45f) {
+                      if (movePtr < 0) {
+                          movePtr = id;
+                          mx0 = x; my0 = y; mx = x; my = y;
+                      }
+                  } else if (lookPtr < 0) {
+                      lookPtr = id;
+                      lastX = x;
+                      lastY = y;
+                  }
+              }
+
+              private void move(int id, float x, float y) {
+                  if (id == movePtr) {
+                      updateMove(x, y);
+                  } else if (id == lookPtr) {
+                      accX += (x - lastX) * SENS;
+                      accY += (y - lastY) * SENS;
+                      lastX = x;
+                      lastY = y;
+                      int ix = (int) accX;
+                      int iy = (int) accY;
+                      if (ix != 0 || iy != 0) {
+                          accX -= ix;
+                          accY -= iy;
+                          SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, ix, iy, true);
+                      }
+                  }
+              }
+
+              private void up(int id) {
+                  for (Btn b : btns) {
+                      if (b.pointer == id) {
+                          b.pointer = -1;
+                          release(b);
+                      }
+                  }
+                  if (id == movePtr) {
+                      movePtr = -1;
+                      setMoveKeys(false, false, false, false);
+                  }
+                  if (id == lookPtr) lookPtr = -1;
+              }
+
+              public void releaseAll() {
+                  for (Btn b : btns) {
+                      if (b.pointer >= 0) {
+                          b.pointer = -1;
+                          release(b);
+                      }
+                  }
+                  movePtr = -1;
+                  lookPtr = -1;
+                  setMoveKeys(false, false, false, false);
+                  invalidate();
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent e) {
+                  int idx = e.getActionIndex();
+                  switch (e.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN:
+                      case MotionEvent.ACTION_POINTER_DOWN:
+                          down(e.getPointerId(idx), e.getX(idx), e.getY(idx));
+                          break;
+                      case MotionEvent.ACTION_MOVE:
+                          for (int i = 0; i < e.getPointerCount(); i++) {
+                              move(e.getPointerId(i), e.getX(i), e.getY(i));
+                          }
+                          break;
+                      case MotionEvent.ACTION_UP:
+                      case MotionEvent.ACTION_POINTER_UP:
+                          up(e.getPointerId(idx));
+                          break;
+                      case MotionEvent.ACTION_CANCEL:
+                          releaseAll();
+                          break;
+                      default:
+                          break;
+                  }
+                  invalidate();
+                  return true;
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  fill.setStyle(Paint.Style.FILL);
+                  for (Btn b : btns) {
+                      fill.setColor(b.pointer >= 0 ? 0x88FFFFFF : 0x44FFFFFF);
+                      c.drawCircle(b.cx, b.cy, b.r, fill);
+                      c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+                  }
+                  if (movePtr >= 0) {
+                      c.drawCircle(mx0, my0, 60 * dp, ring);
+                      fill.setColor(0x66FFFFFF);
+                      c.drawCircle(mx, my, 26 * dp, fill);
+                  }
+              }
+          }
           EOF
 
           cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
           package org.quake3e.android;
 
-          import org.libsdl.app.SDLActivity;
-          import java.io.File;
-          import java.util.ArrayList;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
 
-          public class Q3Activity extends SDLActivity {
+          import org.libsdl.app.SDLActivity;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.FileWriter;
+
+          public class Q3Activity extends SDLActivity implements TouchPad.Listener {
+              private static FileOutputStream stdioOut;
+              private TouchPad pad;
+              private Button toggle;
+
+              private File dataDir() {
+                  File d = getExternalFilesDir(null);
+                  return d != null ? d : getFilesDir();
+              }
+
               @Override
-              protected String[] getLibraries() {
-                  ArrayList<String> l = new ArrayList<>();
-                  File dir = new File(getApplicationInfo().nativeLibraryDir);
-                  for (String n : new String[] { "hidapi", "SDL2", "main" }) {
-                      if (new File(dir, "lib" + n + ".so").exists()) l.add(n);
+              protected void onCreate(Bundle b) {
+                  try {
+                      File d = dataDir();
+                      new File(d, "baseq3").mkdirs();
+                      if (stdioOut == null) {
+                          stdioOut = new FileOutputStream(new File(d, "stdout.log"), false);
+                          Os.dup2(stdioOut.getFD(), 1);
+                          Os.dup2(stdioOut.getFD(), 2);
+                      }
+                  } catch (Exception e) {
                   }
-                  return l.toArray(new String[0]);
+                  super.onCreate(b);
+                  addOverlay();
               }
 
               @Override
               protected String[] getArguments() {
-                  File d = getExternalFilesDir(null);
-                  String p = (d != null ? d : getFilesDir()).getAbsolutePath();
-                  new File(p, "baseq3").mkdirs();
+                  String p = dataDir().getAbsolutePath();
+                  try {
+                      FileWriter w = new FileWriter(new File(p, "baseq3/touch.cfg"), false);
+                      w.write("bind w +forward\n");
+                      w.write("bind s +back\n");
+                      w.write("bind a +moveleft\n");
+                      w.write("bind d +moveright\n");
+                      w.write("bind space +moveup\n");
+                      w.write("bind c +movedown\n");
+                      w.write("bind tab +scores\n");
+                      w.write("bind [ weapprev\n");
+                      w.write("bind ] weapnext\n");
+                      w.write("bind mouse1 +attack\n");
+                      w.close();
+                  } catch (Exception e) {
+                  }
                   return new String[] {
                       "+set", "fs_basepath", p,
                       "+set", "fs_homepath", p,
-                      "+set", "logfile", "2"
+                      "+set", "logfile", "2",
+                      "+set", "developer", "1",
+                      "+set", "vm_game", "1",
+                      "+set", "vm_cgame", "1",
+                      "+set", "vm_ui", "1",
+                      "+set", "com_maxfps", "60",
+                      "+exec", "touch.cfg"
                   };
+              }
+
+              private void addOverlay() {
+                  FrameLayout overlay = new FrameLayout(this);
+                  pad = new TouchPad(this);
+                  pad.setListener(this);
+                  pad.setVisibility(View.GONE);
+                  overlay.addView(pad, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  toggle = new Button(this);
+                  toggle.setText("GRA");
+                  toggle.setAlpha(0.7f);
+                  toggle.setOnClickListener(v -> setGameMode(pad.getVisibility() != View.VISIBLE));
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                  overlay.addView(toggle, lp);
+
+                  addContentView(overlay, new ViewGroup.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              private void setGameMode(boolean game) {
+                  pad.setVisibility(game ? View.VISIBLE : View.GONE);
+                  if (!game) pad.releaseAll();
+                  toggle.setText(game ? "MENU" : "GRA");
+              }
+
+              @Override
+              public void onEsc() {
+                  runOnUiThread(() -> setGameMode(false));
               }
           }
           EOF
