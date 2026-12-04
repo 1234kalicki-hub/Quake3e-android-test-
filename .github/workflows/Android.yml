@@ -1,9 +1,13 @@
+
 name: android
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -16,17 +20,21 @@ jobs:
         run: |
           curl -L -o sdl.zip https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.28.5.zip
           unzip -q sdl.zip
-          grep -rl ALooper_pollAll SDL-release-2.28.5/src | xargs sed -i 's/ALooper_pollAll/ALooper_pollOnce/g'
+          grep -rl ALooper_pollAll SDL-release-2.28.5/src | xargs -r sed -i 's/ALooper_pollAll/ALooper_pollOnce/g'
+
           cmake -S SDL-release-2.28.5 -B sdlbuild \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
             -DSDL_STATIC=OFF
+
           cmake --build sdlbuild -j4
 
       - name: GL and X11 headers only
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libgl-dev libegl-dev libx11-dev x11proto-dev
+
           mkdir glinc
           cp -r /usr/include/GL glinc/
           cp -r /usr/include/X11 glinc/
@@ -36,15 +44,20 @@ jobs:
         run: |
           export CPATH=$PWD/glinc
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+
           sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
           sed -i 's#-fvisibility=hidden#-fPIC -fvisibility=default -Dmain=SDL_main#g' Makefile
+
+          set -o pipefail
+
           make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
             USE_SDL=1 USE_CURL=0 USE_LOCAL_HEADERS=1 \
             USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0 \
             SDL_INCLUDE="-I$PWD/SDL-release-2.28.5/include" \
-            SDL_LIBS="-L$PWD/sdlbuild -lSDL2" 2>&1 | tee build.log || true
-          set -o pipefail
+            SDL_LIBS="-L$PWD/sdlbuild -lSDL2" 2>&1 | tee build.log
+
           OBJS=$(find build/release-linux-aarch64 -name '*.o')
+
           $TC/aarch64-linux-android24-clang -shared -o libmain.so $OBJS \
             -L$PWD/sdlbuild -lSDL2 -lm -ldl -llog -landroid \
             -Wl,--no-undefined 2>&1 | tee -a build.log
@@ -52,12 +65,18 @@ jobs:
       - name: APK project
         run: |
           A=apk/app/src/main
-          mkdir -p $A/jniLibs/arm64-v8a $A/java/org/libsdl/app $A/java/org/quake3e/android
+
+          mkdir -p $A/jniLibs/arm64-v8a
+          mkdir -p $A/java/org/libsdl/app
+          mkdir -p $A/java/org/quake3e/android
+
           cp libmain.so $A/jniLibs/arm64-v8a/
           cp sdlbuild/*.so $A/jniLibs/arm64-v8a/
           cp SDL-release-2.28.5/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
+
           sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 32L * 1024 * 1024)/' $A/java/org/libsdl/app/SDLActivity.java
-          grep -n "SDLThread\", 32L" $A/java/org/libsdl/app/SDLActivity.java
+
+          grep -n "SDLThread" $A/java/org/libsdl/app/SDLActivity.java
 
           cat > apk/settings.gradle <<'EOF'
           pluginManagement {
@@ -77,19 +96,32 @@ jobs:
           EOF
 
           cat > apk/app/build.gradle <<'EOF'
-          plugins { id 'com.android.application' }
+          plugins {
+              id 'com.android.application'
+          }
+
           android {
               namespace 'org.quake3e.android'
               compileSdk 34
+
               defaultConfig {
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
-                  ndk { abiFilters 'arm64-v8a' }
+                  versionCode 2
+                  versionName '1.1'
+
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
               }
-              packaging { jniLibs { useLegacyPackaging = true } }
+
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
@@ -100,28 +132,39 @@ jobs:
           cat > $A/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
               <uses-permission android:name="android.permission.VIBRATE"/>
-              <application android:label="Quake3e" android:allowBackup="false"
+
+              <application
+                  android:label="Quake3e"
+                  android:allowBackup="false"
                   android:extractNativeLibs="true">
-                  <activity android:name="org.quake3e.android.SetupActivity"
+
+                  <activity
+                      android:name="org.quake3e.android.SetupActivity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="landscape"
+                      android:screenOrientation="sensorLandscape"
                       android:theme="@android:style/Theme.Material.NoActionBar">
+
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
+
                   </activity>
-                  <activity android:name="org.quake3e.android.Q3Activity"
+
+                  <activity
+                      android:name="org.quake3e.android.Q3Activity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="landscape"
+                      android:screenOrientation="sensorLandscape"
                       android:launchMode="standard"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
+
               </application>
           </manifest>
           EOF
@@ -132,6 +175,7 @@ jobs:
           import android.app.Activity;
           import android.content.ClipData;
           import android.content.Intent;
+          import android.content.pm.ActivityInfo;
           import android.database.Cursor;
           import android.net.Uri;
           import android.os.Bundle;
@@ -141,11 +185,9 @@ jobs:
           import android.widget.ScrollView;
           import android.widget.TextView;
 
-          import java.io.BufferedReader;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
-          import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.io.RandomAccessFile;
           import java.util.ArrayList;
@@ -163,7 +205,9 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                   super.onCreate(b);
+
                   float dp = getResources().getDisplayMetrics().density;
                   int pad = (int) (16 * dp);
 
@@ -173,7 +217,8 @@ jobs:
 
                   btnPlay = new Button(this);
                   btnPlay.setText("GRAJ");
-                  btnPlay.setOnClickListener(v -> startActivity(new Intent(this, Q3Activity.class)));
+                  btnPlay.setOnClickListener(v ->
+                      startActivity(new Intent(this, Q3Activity.class)));
 
                   btnCopy = new Button(this);
                   btnCopy.setText("Kopiuj pliki gry (.pk3)");
@@ -186,6 +231,7 @@ jobs:
                   status = new TextView(this);
                   status.setTextSize(15);
                   status.setPadding(0, pad, 0, 0);
+
                   ScrollView sv = new ScrollView(this);
                   sv.addView(status);
 
@@ -193,6 +239,7 @@ jobs:
                   root.addView(btnCopy);
                   root.addView(btnLog);
                   root.addView(sv);
+
                   setContentView(root);
               }
 
@@ -205,20 +252,32 @@ jobs:
               private void refresh(String extra) {
                   File dir = new File(dataDir(this), "baseq3");
                   dir.mkdirs();
+
                   StringBuilder sb = new StringBuilder();
                   sb.append("Folder gry:\n").append(dir.getAbsolutePath()).append("\n\n");
+
                   File[] fs = dir.listFiles();
                   boolean pak0 = false;
+
                   if (fs != null) {
                       for (File f : fs) {
                           if (f.getName().endsWith(".pk3")) {
-                              sb.append(f.getName()).append("  ").append(f.length() / 1048576).append(" MB\n");
-                              if (f.getName().equals("pak0.pk3") && f.length() > 0) pak0 = true;
+                              sb.append(f.getName()).append("  ")
+                                  .append(f.length() / 1048576).append(" MB\n");
+
+                              if (f.getName().equals("pak0.pk3") && f.length() > 0) {
+                                  pak0 = true;
+                              }
                           }
                       }
                   }
-                  if (!pak0) sb.append("\nBrak pak0.pk3. Użyj przycisku Kopiuj pliki gry.\n");
+
+                  if (!pak0) {
+                      sb.append("\nBrak pak0.pk3. Użyj przycisku Kopiuj pliki gry.\n");
+                  }
+
                   if (extra != null) sb.append("\n").append(extra);
+
                   status.setText(sb.toString());
                   btnPlay.setEnabled(pak0 && !busy);
                   btnCopy.setEnabled(!busy);
@@ -235,21 +294,29 @@ jobs:
               @Override
               protected void onActivityResult(int req, int res, Intent data) {
                   super.onActivityResult(req, res, data);
+
                   if (req != REQ_PICK || res != RESULT_OK || data == null) return;
+
                   ArrayList<Uri> uris = new ArrayList<>();
                   ClipData cd = data.getClipData();
+
                   if (cd != null) {
-                      for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
+                      for (int i = 0; i < cd.getItemCount(); i++) {
+                          uris.add(cd.getItemAt(i).getUri());
+                      }
                   } else if (data.getData() != null) {
                       uris.add(data.getData());
                   }
+
                   if (!uris.isEmpty()) copyFiles(uris);
               }
 
               private String nameOf(Uri u) {
                   Cursor c = null;
+
                   try {
                       c = getContentResolver().query(u, null, null, null, null);
+
                       if (c != null && c.moveToFirst()) {
                           int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                           if (i >= 0) return c.getString(i);
@@ -258,48 +325,65 @@ jobs:
                   } finally {
                       if (c != null) c.close();
                   }
+
                   return u.getLastPathSegment();
               }
 
               private void copyFiles(final ArrayList<Uri> uris) {
                   busy = true;
                   refresh("Kopiuję...");
+
                   new Thread(() -> {
                       File dir = new File(dataDir(this), "baseq3");
                       dir.mkdirs();
+
                       String result = "Gotowe.";
+
                       try {
                           int n = 0;
+
                           for (Uri u : uris) {
                               String name = nameOf(u);
                               if (name == null) continue;
-                              name = name.toLowerCase().replaceAll("[^a-z0-9._-]", "_");
+
+                              name = name.toLowerCase()
+                                  .replaceAll("[^a-z0-9._-]", "_");
+
                               n++;
-                              final String msg = "Kopiuję " + n + "/" + uris.size() + ": " + name;
+
+                              final String msg = "Kopiuję " + n + "/" +
+                                  uris.size() + ": " + name;
+
                               runOnUiThread(() -> status.setText(msg));
-                              InputStream in = getContentResolver().openInputStream(u);
-                              OutputStream out = new FileOutputStream(new File(dir, name));
-                              byte[] buf = new byte[1 << 20];
-                              int r;
-                              long total = 0;
-                              long lastUi = 0;
-                              while ((r = in.read(buf)) > 0) {
-                                  out.write(buf, 0, r);
-                                  total += r;
-                                  if (total - lastUi > (20L << 20)) {
-                                      lastUi = total;
-                                      final String m2 = msg + "  " + (total >> 20) + " MB";
-                                      runOnUiThread(() -> status.setText(m2));
+
+                              try (InputStream in = getContentResolver().openInputStream(u);
+                                   OutputStream out = new FileOutputStream(new File(dir, name))) {
+
+                                  byte[] buf = new byte[1 << 20];
+                                  int r;
+                                  long total = 0;
+                                  long lastUi = 0;
+
+                                  while ((r = in.read(buf)) > 0) {
+                                      out.write(buf, 0, r);
+                                      total += r;
+
+                                      if (total - lastUi > (20L << 20)) {
+                                          lastUi = total;
+                                          final String m2 = msg + "  " + (total >> 20) + " MB";
+                                          runOnUiThread(() -> status.setText(m2));
+                                      }
                                   }
                               }
-                              out.close();
-                              in.close();
                           }
+
                       } catch (Exception e) {
                           result = "Błąd kopiowania: " + e;
                       }
+
                       final String res = result;
                       busy = false;
+
                       runOnUiThread(() -> refresh(res));
                   }).start();
               }
@@ -307,14 +391,19 @@ jobs:
               private static String tail(File f, int max) {
                   try {
                       if (!f.exists()) return "(brak pliku)\n";
+
                       RandomAccessFile r = new RandomAccessFile(f, "r");
                       long len = r.length();
                       long start = Math.max(0, len - max);
+
                       r.seek(start);
+
                       byte[] b = new byte[(int) (len - start)];
                       r.readFully(b);
                       r.close();
+
                       return new String(b, "UTF-8");
+
                   } catch (Exception e) {
                       return "(błąd: " + e + ")\n";
                   }
@@ -322,16 +411,29 @@ jobs:
 
               private static String logcat(int max) {
                   try {
-                      Process p = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "2000" });
-                      BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      Process p = Runtime.getRuntime().exec(
+                          new String[]{"logcat", "-d", "-t", "2000"});
+
+                      java.io.BufferedReader r = new java.io.BufferedReader(
+                          new java.io.InputStreamReader(p.getInputStream()));
+
                       StringBuilder sb = new StringBuilder();
                       String line;
+
                       while ((line = r.readLine()) != null) {
                           sb.append(line).append('\n');
-                          if (sb.length() > 400000) sb.delete(0, 100000);
+
+                          if (sb.length() > 400000) {
+                              sb.delete(0, 100000);
+                          }
                       }
-                      if (sb.length() > max) sb.delete(0, sb.length() - max);
+
+                      if (sb.length() > max) {
+                          sb.delete(0, sb.length() - max);
+                      }
+
                       return sb.toString();
+
                   } catch (Exception e) {
                       return "(błąd logcat: " + e + ")\n";
                   }
@@ -339,22 +441,33 @@ jobs:
 
               private void shareLogs() {
                   btnLog.setEnabled(false);
+
                   new Thread(() -> {
                       File d = dataDir(this);
                       StringBuilder sb = new StringBuilder();
-                      sb.append("== stdout.log ==\n").append(tail(new File(d, "stdout.log"), 40000));
+
+                      sb.append("== stdout.log ==\n")
+                          .append(tail(new File(d, "stdout.log"), 40000));
+
                       sb.append("\n== qconsole.log ==\n");
+
                       File q = new File(d, "baseq3/qconsole.log");
                       if (!q.exists()) q = new File(d, "qconsole.log");
+
                       sb.append(tail(q, 60000));
-                      sb.append("\n== logcat ==\n").append(logcat(50000));
+                      sb.append("\n== logcat ==\n")
+                          .append(logcat(50000));
+
                       final String text = sb.toString();
+
                       runOnUiThread(() -> {
                           btnLog.setEnabled(true);
+
                           Intent s = new Intent(Intent.ACTION_SEND);
                           s.setType("text/plain");
                           s.putExtra(Intent.EXTRA_SUBJECT, "Quake3e log");
                           s.putExtra(Intent.EXTRA_TEXT, text);
+
                           startActivity(Intent.createChooser(s, "Wyślij logi"));
                       });
                   }).start();
@@ -380,13 +493,17 @@ jobs:
               }
 
               private static final float SENS = 2.0f;
+
               private static final int[] KC = {
-                  KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D
+                  KeyEvent.KEYCODE_W,
+                  KeyEvent.KEYCODE_A,
+                  KeyEvent.KEYCODE_S,
+                  KeyEvent.KEYCODE_D
               };
 
               private static class Btn {
                   final String label;
-                  final int key; // android keycode, 0 = left mouse button
+                  final int key;
                   final float cx, cy, r;
                   int pointer = -1;
 
@@ -403,6 +520,7 @@ jobs:
               private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+
               private Btn[] btns = new Btn[0];
               private Listener listener;
 
@@ -414,10 +532,13 @@ jobs:
 
               public TouchPad(Context ctx) {
                   super(ctx);
+
                   dp = ctx.getResources().getDisplayMetrics().density;
+
                   ring.setStyle(Paint.Style.STROKE);
                   ring.setStrokeWidth(2 * dp);
                   ring.setColor(0x66FFFFFF);
+
                   text.setColor(0xFFFFFFFF);
                   text.setTextAlign(Paint.Align.CENTER);
                   text.setTextSize(13 * dp);
@@ -430,20 +551,23 @@ jobs:
               @Override
               protected void onSizeChanged(int w, int h, int ow, int oh) {
                   float d = dp;
+
                   btns = new Btn[] {
-                      new Btn("OGIEŃ", 0, w - 95 * d, h - 95 * d, 55 * d),
-                      new Btn("SKOK", KeyEvent.KEYCODE_SPACE, w - 205 * d, h - 70 * d, 40 * d),
-                      new Btn("KUC", KeyEvent.KEYCODE_C, w - 95 * d, h - 215 * d, 36 * d),
-                      new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET, w - 205 * d, h - 165 * d, 34 * d),
-                      new Btn("BROŃ-", KeyEvent.KEYCODE_LEFT_BRACKET, w - 205 * d, h - 250 * d, 34 * d),
-                      new Btn("TAB", KeyEvent.KEYCODE_TAB, w - 315 * d, h - 70 * d, 30 * d),
-                      new Btn("ESC", KeyEvent.KEYCODE_ESCAPE, w - 45 * d, 45 * d, 28 * d)
+                      new Btn("OGIEŃ", 0, w - 95*d, h - 95*d, 55*d),
+                      new Btn("SKOK", KeyEvent.KEYCODE_SPACE, w - 205*d, h - 70*d, 40*d),
+                      new Btn("KUC", KeyEvent.KEYCODE_C, w - 95*d, h - 215*d, 36*d),
+                      new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET, w - 205*d, h - 165*d, 34*d),
+                      new Btn("BROŃ-", KeyEvent.KEYCODE_LEFT_BRACKET, w - 205*d, h - 250*d, 34*d),
+                      new Btn("TAB", KeyEvent.KEYCODE_TAB, w - 315*d, h - 70*d, 30*d),
+                      new Btn("ESC", KeyEvent.KEYCODE_ESCAPE, w - 45*d, 45*d, 28*d)
                   };
               }
 
               private void press(Btn b) {
                   if (b.key == 0) {
-                      SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN, 0f, 0f, true);
+                      SDLActivity.onNativeMouse(
+                          MotionEvent.BUTTON_PRIMARY,
+                          MotionEvent.ACTION_DOWN, 0f, 0f, true);
                   } else {
                       SDLActivity.onNativeKeyDown(b.key);
                   }
@@ -451,18 +575,24 @@ jobs:
 
               private void release(Btn b) {
                   if (b.key == 0) {
-                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
+                      SDLActivity.onNativeMouse(
+                          0, MotionEvent.ACTION_UP, 0f, 0f, true);
                   } else {
                       SDLActivity.onNativeKeyUp(b.key);
-                      if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) listener.onEsc();
+
+                      if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) {
+                          listener.onEsc();
+                      }
                   }
               }
 
               private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
-                  boolean[] n = { w, a, s, d };
+                  boolean[] n = {w, a, s, d};
+
                   for (int i = 0; i < 4; i++) {
                       if (n[i] != ks[i]) {
                           ks[i] = n[i];
+
                           if (n[i]) SDLActivity.onNativeKeyDown(KC[i]);
                           else SDLActivity.onNativeKeyUp(KC[i]);
                       }
@@ -472,31 +602,57 @@ jobs:
               private void updateMove(float x, float y) {
                   float max = 60 * dp;
                   float dead = 16 * dp;
+
                   float dx = x - mx0;
                   float dy = y - my0;
-                  if (dx > max) { mx0 += dx - max; dx = max; }
-                  else if (dx < -max) { mx0 += dx + max; dx = -max; }
-                  if (dy > max) { my0 += dy - max; dy = max; }
-                  else if (dy < -max) { my0 += dy + max; dy = -max; }
+
+                  if (dx > max) {
+                      mx0 += dx - max;
+                      dx = max;
+                  } else if (dx < -max) {
+                      mx0 += dx + max;
+                      dx = -max;
+                  }
+
+                  if (dy > max) {
+                      my0 += dy - max;
+                      dy = max;
+                  } else if (dy < -max) {
+                      my0 += dy + max;
+                      dy = -max;
+                  }
+
                   mx = mx0 + dx;
                   my = my0 + dy;
-                  setMoveKeys(dy < -dead, dx < -dead, dy > dead, dx > dead);
+
+                  setMoveKeys(
+                      dy < -dead,
+                      dx < -dead,
+                      dy > dead,
+                      dx > dead
+                  );
               }
 
               private void down(int id, float x, float y) {
                   for (Btn b : btns) {
                       float ex = x - b.cx;
                       float ey = y - b.cy;
-                      if (b.pointer < 0 && ex * ex + ey * ey <= b.r * b.r * 1.4f) {
+
+                      if (b.pointer < 0 &&
+                          ex*ex + ey*ey <= b.r*b.r*1.4f) {
                           b.pointer = id;
                           press(b);
                           return;
                       }
                   }
+
                   if (x < getWidth() * 0.45f) {
                       if (movePtr < 0) {
                           movePtr = id;
-                          mx0 = x; my0 = y; mx = x; my = y;
+                          mx0 = x;
+                          my0 = y;
+                          mx = x;
+                          my = y;
                       }
                   } else if (lookPtr < 0) {
                       lookPtr = id;
@@ -508,17 +664,23 @@ jobs:
               private void move(int id, float x, float y) {
                   if (id == movePtr) {
                       updateMove(x, y);
+
                   } else if (id == lookPtr) {
                       accX += (x - lastX) * SENS;
                       accY += (y - lastY) * SENS;
+
                       lastX = x;
                       lastY = y;
+
                       int ix = (int) accX;
                       int iy = (int) accY;
+
                       if (ix != 0 || iy != 0) {
                           accX -= ix;
                           accY -= iy;
-                          SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, ix, iy, true);
+
+                          SDLActivity.onNativeMouse(
+                              0, MotionEvent.ACTION_MOVE, ix, iy, true);
                       }
                   }
               }
@@ -530,10 +692,12 @@ jobs:
                           release(b);
                       }
                   }
+
                   if (id == movePtr) {
                       movePtr = -1;
                       setMoveKeys(false, false, false, false);
                   }
+
                   if (id == lookPtr) lookPtr = -1;
               }
 
@@ -544,8 +708,10 @@ jobs:
                           release(b);
                       }
                   }
+
                   movePtr = -1;
                   lookPtr = -1;
+
                   setMoveKeys(false, false, false, false);
                   invalidate();
               }
@@ -553,26 +719,29 @@ jobs:
               @Override
               public boolean onTouchEvent(MotionEvent e) {
                   int idx = e.getActionIndex();
+
                   switch (e.getActionMasked()) {
                       case MotionEvent.ACTION_DOWN:
                       case MotionEvent.ACTION_POINTER_DOWN:
                           down(e.getPointerId(idx), e.getX(idx), e.getY(idx));
                           break;
+
                       case MotionEvent.ACTION_MOVE:
                           for (int i = 0; i < e.getPointerCount(); i++) {
                               move(e.getPointerId(i), e.getX(i), e.getY(i));
                           }
                           break;
+
                       case MotionEvent.ACTION_UP:
                       case MotionEvent.ACTION_POINTER_UP:
                           up(e.getPointerId(idx));
                           break;
+
                       case MotionEvent.ACTION_CANCEL:
                           releaseAll();
                           break;
-                      default:
-                          break;
                   }
+
                   invalidate();
                   return true;
               }
@@ -580,15 +749,23 @@ jobs:
               @Override
               protected void onDraw(Canvas c) {
                   fill.setStyle(Paint.Style.FILL);
+
                   for (Btn b : btns) {
-                      fill.setColor(b.pointer >= 0 ? 0x88FFFFFF : 0x44FFFFFF);
+                      fill.setColor(
+                          b.pointer >= 0 ? 0x88FFFFFF : 0x44FFFFFF);
+
                       c.drawCircle(b.cx, b.cy, b.r, fill);
-                      c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+
+                      c.drawText(
+                          b.label, b.cx,
+                          b.cy + text.getTextSize()/3, text);
                   }
+
                   if (movePtr >= 0) {
-                      c.drawCircle(mx0, my0, 60 * dp, ring);
+                      c.drawCircle(mx0, my0, 60*dp, ring);
+
                       fill.setColor(0x66FFFFFF);
-                      c.drawCircle(mx, my, 26 * dp, fill);
+                      c.drawCircle(mx, my, 26*dp, fill);
                   }
               }
           }
@@ -597,6 +774,7 @@ jobs:
           cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
           package org.quake3e.android;
 
+          import android.content.pm.ActivityInfo;
           import android.os.Bundle;
           import android.system.Os;
           import android.view.Gravity;
@@ -612,7 +790,9 @@ jobs:
           import java.io.FileWriter;
 
           public class Q3Activity extends SDLActivity implements TouchPad.Listener {
+
               private static FileOutputStream stdioOut;
+
               private TouchPad pad;
               private Button toggle;
 
@@ -623,16 +803,23 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
+                  setRequestedOrientation(
+                      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+
                   try {
                       File d = dataDir();
                       new File(d, "baseq3").mkdirs();
+
                       if (stdioOut == null) {
-                          stdioOut = new FileOutputStream(new File(d, "stdout.log"), false);
+                          stdioOut = new FileOutputStream(
+                              new File(d, "stdout.log"), false);
+
                           Os.dup2(stdioOut.getFD(), 1);
                           Os.dup2(stdioOut.getFD(), 2);
                       }
                   } catch (Exception e) {
                   }
+
                   super.onCreate(b);
                   addOverlay();
               }
@@ -640,8 +827,11 @@ jobs:
               @Override
               protected String[] getArguments() {
                   String p = dataDir().getAbsolutePath();
+
                   try {
-                      FileWriter w = new FileWriter(new File(p, "baseq3/touch.cfg"), false);
+                      FileWriter w = new FileWriter(
+                          new File(p, "baseq3/touch.cfg"), false);
+
                       w.write("bind w +forward\n");
                       w.write("bind s +back\n");
                       w.write("bind a +moveleft\n");
@@ -652,9 +842,12 @@ jobs:
                       w.write("bind [ weapprev\n");
                       w.write("bind ] weapnext\n");
                       w.write("bind mouse1 +attack\n");
+
                       w.close();
+
                   } catch (Exception e) {
                   }
+
                   return new String[] {
                       "+set", "fs_basepath", p,
                       "+set", "fs_homepath", p,
@@ -670,28 +863,40 @@ jobs:
 
               private void addOverlay() {
                   FrameLayout overlay = new FrameLayout(this);
+
                   pad = new TouchPad(this);
                   pad.setListener(this);
                   pad.setVisibility(View.GONE);
+
                   overlay.addView(pad, new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
 
                   toggle = new Button(this);
                   toggle.setText("GRA");
                   toggle.setAlpha(0.7f);
-                  toggle.setOnClickListener(v -> setGameMode(pad.getVisibility() != View.VISIBLE));
-                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                      Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+
+                  toggle.setOnClickListener(v ->
+                      setGameMode(pad.getVisibility() != View.VISIBLE));
+
+                  FrameLayout.LayoutParams lp =
+                      new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+
                   overlay.addView(toggle, lp);
 
                   addContentView(overlay, new ViewGroup.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
               }
 
               private void setGameMode(boolean game) {
                   pad.setVisibility(game ? View.VISIBLE : View.GONE);
+
                   if (!game) pad.releaseAll();
+
                   toggle.setText(game ? "MENU" : "GRA");
               }
 
