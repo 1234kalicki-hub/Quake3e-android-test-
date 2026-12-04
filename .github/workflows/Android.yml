@@ -1,4 +1,3 @@
-
 name: android
 
 on:
@@ -40,7 +39,6 @@ jobs:
           cp -r /usr/include/X11 glinc/
           cp -r /usr/include/KHR glinc/ || true
 
-      # FIX: SDL_MAIN / undefined symbol main
       - name: Quake3e to libmain.so
         shell: bash
         run: |
@@ -51,6 +49,36 @@ jobs:
 
           sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
           sed -i 's#-fvisibility=hidden#-fPIC -fvisibility=default -Dmain=SDL_main#g' Makefile
+
+          # Android Vulkan fix: panel rotation vs. landscape window
+          python3 - <<'PY'
+          p = 'code/renderervk/vk.c'
+          s = open(p).read()
+
+          a1 = "\tvk.clearAttachment = qtrue;\n"
+          fix1 = (
+          "\t// Android: panel is rotated relative to the window. Render upright and let\n"
+          "\t// the compositor rotate, instead of using the pre-rotated extent.\n"
+          "\tif ( surface_caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR\n"
+          "\t\t&& ( surface_caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ) ) {\n"
+          "\t\timage_extent.width = MIN( surface_caps.maxImageExtent.width, MAX( surface_caps.minImageExtent.width, (uint32_t) glConfig.vidWidth ) );\n"
+          "\t\timage_extent.height = MIN( surface_caps.maxImageExtent.height, MAX( surface_caps.minImageExtent.height, (uint32_t) glConfig.vidHeight ) );\n"
+          "\t\tsurface_caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n"
+          "\t}\n\n"
+          )
+          assert s.count(a1) == 1, 'a1 %d' % s.count(a1)
+          s = s.replace(a1, fix1 + a1)
+
+          # Android reports VK_SUBOPTIMAL_KHR every frame when the compositor rotates:
+          # treat it as success, otherwise the swapchain is recreated every frame.
+          a2 = "\t\tcase VK_SUCCESS:\n\t\t\tbreak;\n\t\tcase VK_SUBOPTIMAL_KHR:\n\t\tcase VK_ERROR_OUT_OF_DATE_KHR:\n"
+          fix2 = "\t\tcase VK_SUCCESS:\n\t\tcase VK_SUBOPTIMAL_KHR:\n\t\t\tbreak;\n\t\tcase VK_ERROR_OUT_OF_DATE_KHR:\n"
+          assert s.count(a2) == 1, 'a2 %d' % s.count(a2)
+          s = s.replace(a2, fix2)
+
+          open(p, 'w').write(s)
+          print("vk.c patched")
+          PY
 
           # Build Quake3e objects.
           # The desktop executable link is not needed for Android.
@@ -136,8 +164,8 @@ jobs:
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 3
-                  versionName '1.2'
+                  versionCode 4
+                  versionName '1.3'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -213,10 +241,13 @@ jobs:
           import android.widget.ScrollView;
           import android.widget.TextView;
 
+          import java.io.BufferedReader;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.io.InputStreamReader;
           import java.io.OutputStream;
+          import java.io.RandomAccessFile;
           import java.util.ArrayList;
 
           public class SetupActivity extends Activity {
@@ -416,6 +447,41 @@ jobs:
                   }).start();
               }
 
+              private static String tail(File f, int max) {
+                  try {
+                      if (!f.exists()) return "(brak pliku)\n";
+                      RandomAccessFile r = new RandomAccessFile(f, "r");
+                      long len = r.length();
+                      long start = Math.max(0, len - max);
+                      r.seek(start);
+                      byte[] b = new byte[(int) (len - start)];
+                      r.readFully(b);
+                      r.close();
+                      return new String(b, "UTF-8");
+                  } catch (Exception e) {
+                      return "(błąd: " + e + ")\n";
+                  }
+              }
+
+              private static String logcat(int max) {
+                  try {
+                      Process p = Runtime.getRuntime().exec(
+                          new String[] { "logcat", "-d", "-t", "2000" });
+                      BufferedReader r = new BufferedReader(
+                          new InputStreamReader(p.getInputStream()));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line).append('\n');
+                          if (sb.length() > 400000) sb.delete(0, 100000);
+                      }
+                      if (sb.length() > max) sb.delete(0, sb.length() - max);
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return "(błąd logcat: " + e + ")\n";
+                  }
+              }
+
               private void shareLogs() {
                   btnLog.setEnabled(false);
 
@@ -423,7 +489,15 @@ jobs:
                       File d = dataDir(this);
                       StringBuilder sb = new StringBuilder();
 
-                      sb.append("Folder danych: ").append(d.getAbsolutePath());
+                      sb.append("== stdout.log ==\n")
+                          .append(tail(new File(d, "stdout.log"), 40000));
+
+                      sb.append("\n== qconsole.log ==\n");
+                      File q = new File(d, "baseq3/qconsole.log");
+                      if (!q.exists()) q = new File(d, "qconsole.log");
+                      sb.append(tail(q, 60000));
+
+                      sb.append("\n== logcat ==\n").append(logcat(50000));
 
                       final String text = sb.toString();
 
