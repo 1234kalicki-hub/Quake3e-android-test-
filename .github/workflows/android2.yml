@@ -83,7 +83,7 @@ jobs:
             USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0 \
             SDL_INCLUDE="-I$PWD/SDL-release-2.28.5/include" \
             SDL_LIBS="-L$PWD/sdlbuild -lSDL2" \
-            2>&1 | tee build.log || true
+            2>&1 | tee build.log
 
           OBJS=$(find build/release-linux-aarch64 -name '*.o')
 
@@ -137,13 +137,13 @@ jobs:
 
           rootProject.name = "Quake3eAndroid"
           include ':app'
-EOF
+          EOF
 
           cat > apk/build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
           }
-EOF
+          EOF
 
           cat > apk/app/build.gradle <<'EOF'
           plugins {
@@ -177,7 +177,7 @@ EOF
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-EOF
+          EOF
 
           cat > $A/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -217,7 +217,7 @@ EOF
 
               </application>
           </manifest>
-EOF
+          EOF
 
           # ========== SetupActivity (Vista + mody) ==========
           cat > $A/java/org/quake3e/android/SetupActivity.java <<'EOF'
@@ -662,7 +662,7 @@ EOF
                   }
               }
           }
-EOF
+          EOF
 
           # ========== TouchPad – stały joystick + nowy układ ==========
           cat > $A/java/org/quake3e/android/TouchPad.java <<'EOF'
@@ -964,7 +964,7 @@ EOF
                   }
               }
           }
-EOF
+          EOF
 
           # ========== Q3Activity ==========
           cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
@@ -1111,7 +1111,7 @@ EOF
                   runOnUiThread(() -> setGameMode(false));
               }
           }
-EOF
+          EOF
 
           # ========== Vista style ==========
           cat > $A/java/org/quake3e/android/Vista.java <<'EOF'
@@ -1192,7 +1192,7 @@ EOF
                           g(0xCCFFFFFF, 0x88E6F4FF, 8 * dp, 0xDDFFFFFF, dp));
               }
           }
-EOF
+          EOF
 
       - name: Gradle build
         run: |
