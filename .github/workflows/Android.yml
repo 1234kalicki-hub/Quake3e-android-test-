@@ -116,7 +116,7 @@ jobs:
                       </intent-filter>
                   </activity>
                   <activity android:name="org.quake3e.android.Q3Activity"
-                      android:exported="false"
+                      android:exported="true"
                       android:label="Quake3e"
                       android:screenOrientation="sensorLandscape"
                       android:launchMode="singleInstance"
