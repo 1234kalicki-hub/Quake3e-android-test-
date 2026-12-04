@@ -108,6 +108,7 @@ jobs:
                   <activity android:name="org.quake3e.android.SetupActivity"
                       android:exported="true"
                       android:label="Quake3e"
+                      android:screenOrientation="sensorLandscape"
                       android:theme="@android:style/Theme.Material.NoActionBar">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
