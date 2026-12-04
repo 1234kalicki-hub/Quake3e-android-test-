@@ -78,8 +78,7 @@ jobs:
           print("vk.c patched")
           PY
 
-          # make będzie srał na "undefined symbol: main" bo zrobiliśmy -Dmain=SDL_main
-          # to normalne – zbieramy .o i linkujemy sami do .so
+          # make będzie krzyczał na undefined symbol: main – to normalne przy -Dmain=SDL_main
           make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
             USE_SDL=1 USE_CURL=0 USE_LOCAL_HEADERS=1 \
             USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0 \
@@ -160,8 +159,8 @@ EOF
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 7
-                  versionName '1.6-free-look'
+                  versionCode 9
+                  versionName '1.8-free-look'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -400,9 +399,7 @@ EOF
               }
 
               private void setProgress(String msg) {
-                  runOnUiThread(() -> {
-                      status.setText("Kopiowanie w toku...\n\n" + msg);
-                  });
+                  runOnUiThread(() -> status.setText("Kopiowanie w toku...\n\n" + msg));
               }
 
               private void pickPk3() {
@@ -427,7 +424,9 @@ EOF
                       ArrayList<Uri> uris = new ArrayList<>();
                       ClipData cd = data.getClipData();
                       if (cd != null) {
-                          for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
+                          for (int i = 0; i < cd.getItemCount(); i++) {
+                              uris.add(cd.getItemAt(i).getUri());
+                          }
                       } else if (data.getData() != null) {
                           uris.add(data.getData());
                       }
@@ -502,16 +501,13 @@ EOF
 
                               final String fname = name;
                               final int cur = done + 1;
-                              final long already = copiedBytes;
 
-                              setProgress(String.format(
-                                  "Plik %d / %d\n%s\n\nSkopiowano: %s / %s",
-                                  cur, total, fname,
-                                  fmtMB(already), fmtMB(totalBytes)));
+                              setProgress(String.format("Plik %d / %d\n%s\n\nSkopiowano: %s / %s",
+                                      cur, total, fname, fmtMB(copiedBytes), fmtMB(totalBytes)));
 
                               try (InputStream in = getContentResolver().openInputStream(u);
                                    OutputStream out = new FileOutputStream(new File(dir, name))) {
-                                  if (in == null) { donedone++; continue; }
+                                  if (in == null) { done++; continue; }
                                   byte[] buf = new byte[65536];
                                   int n;
                                   long lastUi = 0;
@@ -520,11 +516,8 @@ EOF
                                       copiedBytes += n;
                                       if (copiedBytes - lastUi > 512 * 1024) {
                                           lastUi = copiedBytes;
-                                          final long cpy = copiedBytes;
-                                          setProgress(String.format(
-                                              "Plik %d / %d\n%s\n\nSkopiowano łącznie: %s / %s",
-                                              cur, total, fname,
-                                              fmtMB(cpy), fmtMB(totalBytes)));
+                                          setProgress(String.format("Plik %d / %d\n%s\n\nSkopiowano łącznie: %s / %s",
+                                                  cur, total, fname, fmtMB(copiedBytes), fmtMB(totalBytes)));
                                       }
                                   }
                               }
@@ -608,18 +601,16 @@ EOF
 
                           Uri child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
 
-                          if (DocumentsContract.Document.MIME_TYPE__TYPE_DIR.equals(mime)) {
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                               File sub = new File(destDir, name);
                               sub.mkdirs();
                               copyTreeRecursive(treeUri, child, sub, modName, copied, files);
                           } else {
                               final String fname = name;
-                              final long already = copied.get();
                               final long fileCount = files.get() + 1;
 
-                              setProgress(String.format(
-                                  "Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
-                                  modName, fileCount, fname, fmtMB(already)));
+                              setProgress(String.format("Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
+                                      modName, fileCount, fname, fmtMB(copied.get())));
 
                               try (InputStream in = getContentResolver().openInputStream(child);
                                    OutputStream out = new FileOutputStream(new File(destDir, name))) {
@@ -632,9 +623,8 @@ EOF
                                       long now = copied.addAndGet(n);
                                       if (now - lastUi > 512 * 1024) {
                                           lastUi = now;
-                                          setProgress(String.format(
-                                              "Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
-                                              modName, fileCount, fname, fmtMB(now)));
+                                          setProgress(String.format("Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
+                                                  modName, fileCount, fname, fmtMB(now)));
                                       }
                                   }
                               }
@@ -716,19 +706,15 @@ EOF
 
               private Btn[] btns = new Btn[0];
               private Listener listener;
-
               private final boolean[] ks = new boolean[4];
 
-              // stały joystick (lewa strona)
               private float joyCx, joyCy, joyR;
               private int movePtr = -1;
               private float mx, my;
 
-              // free look (prawa strona ekranu)
               private int lookPtr = -1;
               private float lookLastX, lookLastY;
               private float accX, accY;
-
               private int screenW;
 
               public TouchPad(Context ctx) {
@@ -758,26 +744,25 @@ EOF
                   screenW = w;
                   float d = dp;
 
-                  // stały joystick – lewy dolny
                   joyR = 68 * d;
                   joyCx = 110 * d;
                   joyCy = h - 130 * d;
                   mx = joyCx;
                   my = joyCy;
 
-                  Btn fire = new Btn("OGIEŃ", 0);
-                  Btn jump = new Btn("SKOK", KeyEvent.KEYCODE_SPACE);
+                  Btn fire   = new Btn("OGIEŃ", 0);
+                  Btn jump   = new Btn("SKOK", KeyEvent.KEYCODE_SPACE);
                   Btn crouch = new Btn("KUC", KeyEvent.KEYCODE_C);
-                  Btn weapP = new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET);
-                  Btn weapM = new Btn("BROŃ−", KeyEvent.KEYCODE_LEFT_BRACKET);
-                  ent = new Btn("ESC", KeyEvent.KEYCODE_ESCAPE);
+                  Btn weapP  = new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET);
+                  Btn weapM  = new Btn("BROŃ−", KeyEvent.KEYCODE_LEFT_BRACKET);
+                  Btn esc    = new Btn("ESC", KeyEvent.KEYCODE_ESCAPE);
 
-                  weapM.cx = 55 * d;   weapM.cy = h - 280 * d; weapM.r = 32 * d;
-                  weapP.cx = 140 * d;  weapP.cy = h - 280 * d; weapP.r = 32 * d;
+                  weapM.cx = 55 * d;    weapM.cy = h - 280 * d; weapM.r = 32 * d;
+                  weapP.cx = 140 * d;   weapP.cy = h - 280 * d; weapP.r = 32 * d;
 
-                  esc.cx = w - 50 * d;   esc.cy = 48 * d;      esc.r = 28 * d;
-                  fire.cx = w - 110 * d; fire.cy = h - 130 * d; fire.r = 58 * d;
-                  jump.cx = w - 210 * d; jump.cy = h - 95 * d;  jump.r = 40 * d;
+                  esc.cx    = w - 50 * d;  esc.cy    = 48 * d;      esc.r    = 28 * d;
+                  fire.cx   = w - 110 * d; fire.cy   = h - 130 * d; fire.r   = 58 * d;
+                  jump.cx   = w - 210 * d; jump.cy   = h - 95 * d;  jump.r   = 40 * d;
                   crouch.cx = w - 210 * d; crouch.cy = h - 190 * d; crouch.r = 36 * d;
 
                   btns = new Btn[] { fire, jump, crouch, weapP, weapM, esc };
@@ -785,8 +770,7 @@ EOF
 
               private void press(Btn b) {
                   if (b.key == 0) {
-                      SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY,
-                              MotionEvent.ACTION_DOWN, 0f, 0f, true);
+                      SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN, 0f, 0f, true);
                   } else {
                       SDLActivity.onNativeKeyDown(b.key);
                   }
@@ -831,12 +815,7 @@ EOF
                   float nx = dx / joyR;
                   float ny = dy / joyR;
 
-                  setMoveKeys(
-                      ny < -dead,
-                      nx < -dead,
-                      ny > dead,
-                      nx > dead
-                  );
+                  setMoveKeys(ny < -dead, nx < -dead, ny > dead, nx > dead);
               }
 
               private void look(float dx, float dy) {
@@ -851,17 +830,7 @@ EOF
                   }
               }
 
-              private boolean isOnButton(float x, float y) {
-                  for (Btn b : btns) {
-                      float dx = x - b.cx;
-                      float dy = y - b.cy;
-                      if (dx * dx + dy * dy <= b.r * b.r) return true;
-                  }
-                  return false;
-              }
-
               private void down(int id, float x, float y) {
-                  // najpierw przyciski
                   for (Btn b : btns) {
                       float dx = x - b.cx;
                       float dy = y - b.cy;
@@ -872,7 +841,6 @@ EOF
                       }
                   }
 
-                  // joystick (lewa strona)
                   float dx = x - joyCx;
                   float dy = y - joyCy;
                   if (dx * dx + dy * dy <= (joyR + 40 * dp) * (joyR + 40 * dp)) {
@@ -881,7 +849,7 @@ EOF
                       return;
                   }
 
-                  // free look – prawa połowa ekranu (i nie na przycisku)
+                  // free look – prawa strona ekranu
                   if (x > screenW * 0.42f) {
                       lookPtr = id;
                       lookLastX = x;
@@ -890,7 +858,6 @@ EOF
               }
 
               private void move(int id, float x, float y) {
-                  // przyciski (szczególnie ogień – nic nie robimy przy ruchu)
                   for (Btn b : btns) {
                       if (b.pointer == id) return;
                   }
@@ -969,7 +936,6 @@ EOF
 
               @Override
               protected void onDraw(Canvas c) {
-                  // joystick
                   c.drawCircle(joyCx, joyCy, joyR, basePaint);
                   c.drawCircle(joyCx, joyCy, joyR * 0.35f, ring);
 
@@ -977,7 +943,6 @@ EOF
                   fill.setColor(movePtr >= 0 ? 0xAAFFFFFF : 0x66FFFFFF);
                   c.drawCircle(mx, my, 28 * dp, fill);
 
-                  // przyciski
                   for (Btn b : btns) {
                       boolean pressed = b.pointer >= 0;
                       if (b.key == 0) {
@@ -1111,8 +1076,7 @@ EOF
                   toggle.setText("GRA");
                   toggle.setAlpha(0.75f);
 
-                  toggle.setOnClickListener(v ->
-                          setGameMode(pad.getVisibility() != View.VISIBLE));
+                  toggle.setOnClickListener(v -> setGameMode(pad.getVisibility() != View.VISIBLE));
 
                   FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1139,7 +1103,7 @@ EOF
           }
 EOF
 
-          # ========== Vista style ==========
+          # ========== Vista ==========
           cat > $A/java/org/quake3e/android/Vista.java <<'EOF'
           package org.quake3e.android;
 
@@ -1166,12 +1130,8 @@ EOF
 
               private static void style(Button b, int top, int mid, int bot, float dp) {
                   StateListDrawable s = new StateListDrawable();
-
-                  GradientDrawable pressed = g(bot, mid, 6 * dp, 0xFF1A3A5A, dp);
-                  GradientDrawable normal  = g(top, mid, 6 * dp, 0xFF2A5A8A, dp);
-
-                  s.addState(new int[]{android.R.attr.state_pressed}, pressed);
-                  s.addState(new int[]{}, normal);
+                  s.addState(new int[]{android.R.attr.state_pressed}, g(bot, mid, 6 * dp, 0xFF1A3A5A, dp));
+                  s.addState(new int[]{}, g(top, mid, 6 * dp, 0xFF2A5A8A, dp));
 
                   b.setBackground(s);
                   b.setStateListAnimator(null);
