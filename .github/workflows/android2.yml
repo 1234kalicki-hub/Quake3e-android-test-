@@ -138,13 +138,13 @@ jobs:
 
           rootProject.name = "Quake3eAndroid"
           include ':app'
-EOF
+          EOF
 
           cat > apk/build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
           }
-EOF
+          EOF
 
           cat > apk/app/build.gradle <<'EOF'
           plugins {
@@ -178,7 +178,7 @@ EOF
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-EOF
+          EOF
 
           cat > $A/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -218,7 +218,7 @@ EOF
 
               </application>
           </manifest>
-EOF
+          EOF
 
           # ========== SetupActivity ==========
           cat > $A/java/org/quake3e/android/SetupActivity.java <<'EOF'
@@ -657,7 +657,7 @@ EOF
                   }
               }
           }
-EOF
+          EOF
 
           # ========== TouchPad – free look na prawej stronie ==========
           cat > $A/java/org/quake3e/android/TouchPad.java <<'EOF'
@@ -956,7 +956,7 @@ EOF
                   }
               }
           }
-EOF
+          EOF
 
           # ========== Q3Activity ==========
           cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
@@ -1101,7 +1101,7 @@ EOF
                   runOnUiThread(() -> setGameMode(false));
               }
           }
-EOF
+          EOF
 
           # ========== Vista ==========
           cat > $A/java/org/quake3e/android/Vista.java <<'EOF'
@@ -1177,7 +1177,7 @@ EOF
                           g(0xCCFFFFFF, 0x88E6F4FF, 8 * dp, 0xDDFFFFFF, dp));
               }
           }
-EOF
+          EOF
 
       - name: Gradle build
         run: |
