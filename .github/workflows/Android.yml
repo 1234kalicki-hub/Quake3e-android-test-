@@ -119,7 +119,7 @@ jobs:
                       android:exported="true"
                       android:label="Quake3e"
                       android:screenOrientation="landscape"
-                      android:launchMode="b"
+                      android:launchMode="standard"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
               </application>
