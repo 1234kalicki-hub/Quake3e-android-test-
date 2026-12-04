@@ -14,7 +14,8 @@ jobs:
 
       - name: SDL2 for Android
         run: |
-          sed -i 's/orientation = portrait/orientation = landscape/g' buildozer.spec
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
           curl -L -o sdl.zip https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.28.5.zip
           unzip -q sdl.zip
           grep -rl ALooper_pollAll SDL-release-2.28.5/src | xargs sed -i 's/ALooper_pollAll/ALooper_pollOnce/g'
@@ -26,7 +27,8 @@ jobs:
 
       - name: GL and X11 headers only
         run: |
-          sed -i 's/orientation = portrait/orientation = landscape/g' buildozer.spec
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
           sudo apt-get update -qq
           sudo apt-get install -y libgl-dev libegl-dev libx11-dev x11proto-dev
           mkdir glinc
@@ -36,7 +38,8 @@ jobs:
 
       - name: Quake3e to libmain.so
         run: |
-          sed -i 's/orientation = portrait/orientation = landscape/g' buildozer.spec
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
           export CPATH=$PWD/glinc
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
@@ -54,7 +57,8 @@ jobs:
 
       - name: APK project
         run: |
-          sed -i 's/orientation = portrait/orientation = landscape/g' buildozer.spec
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
           A=apk/app/src/main
           mkdir -p $A/jniLibs/arm64-v8a $A/java/org/libsdl/app $A/java/org/quake3e/android
           cp libmain.so $A/jniLibs/arm64-v8a/
