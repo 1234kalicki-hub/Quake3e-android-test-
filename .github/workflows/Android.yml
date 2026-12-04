@@ -18,12 +18,13 @@ jobs:
             -DSDL_STATIC=OFF
           cmake --build sdlbuild -j4
 
-      - name: GL headers only
+      - name: GL and X11 headers only
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libgl-dev libegl-dev
+          sudo apt-get install -y libgl-dev libegl-dev libx11-dev x11proto-dev
           mkdir glinc
           cp -r /usr/include/GL glinc/
+          cp -r /usr/include/X11 glinc/
           cp -r /usr/include/KHR glinc/ || true
 
       - name: Quake3e
