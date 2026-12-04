@@ -136,8 +136,8 @@ jobs:
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName '1.1'
+                  versionCode 3
+                  versionName '1.2'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -174,7 +174,8 @@ jobs:
                       android:name="org.quake3e.android.SetupActivity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="sensorLandscape"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize"
                       android:theme="@android:style/Theme.Material.NoActionBar">
 
                       <intent-filter>
@@ -187,7 +188,7 @@ jobs:
                       android:name="org.quake3e.android.Q3Activity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="sensorLandscape"
+                      android:screenOrientation="landscape"
                       android:launchMode="standard"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
@@ -231,8 +232,8 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
-                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                   super.onCreate(b);
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
 
                   float dp = getResources().getDisplayMetrics().density;
                   int pad = (int) (16 * dp);
@@ -766,8 +767,9 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
+                  super.onCreate(b);
                   setRequestedOrientation(
-                      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                      ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
 
                   try {
                       File d = dataDir();
@@ -783,8 +785,15 @@ jobs:
                   } catch (Exception e) {
                   }
 
-                  super.onCreate(b);
                   addOverlay();
+              }
+
+              // SDL calls this method when its native window requests an orientation.
+              // Always keep the Android activity in landscape mode.
+              @Override
+              public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+                  setRequestedOrientation(
+                      ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
               }
 
               @Override
