@@ -18,9 +18,18 @@ jobs:
             -DSDL_STATIC=OFF
           cmake --build sdlbuild -j4
 
+      - name: GL headers only
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgl-dev libegl-dev
+          mkdir glinc
+          cp -r /usr/include/GL glinc/
+          cp -r /usr/include/KHR glinc/ || true
+
       - name: Quake3e
         run: |
           set -o pipefail
+          export CPATH=$PWD/glinc
           sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
