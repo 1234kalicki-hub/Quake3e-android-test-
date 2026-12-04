@@ -78,12 +78,14 @@ jobs:
           print("vk.c patched")
           PY
 
+          # make będzie srał na "undefined symbol: main" bo zrobiliśmy -Dmain=SDL_main
+          # to normalne – zbieramy .o i linkujemy sami do .so
           make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
             USE_SDL=1 USE_CURL=0 USE_LOCAL_HEADERS=1 \
             USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0 \
             SDL_INCLUDE="-I$PWD/SDL-release-2.28.5/include" \
             SDL_LIBS="-L$PWD/sdlbuild -lSDL2" \
-            2>&1 | tee build.log
+            2>&1 | tee build.log || true
 
           OBJS=$(find build/release-linux-aarch64 -name '*.o')
 
@@ -137,13 +139,13 @@ jobs:
 
           rootProject.name = "Quake3eAndroid"
           include ':app'
-          EOF
+EOF
 
           cat > apk/build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
           }
-          EOF
+EOF
 
           cat > apk/app/build.gradle <<'EOF'
           plugins {
@@ -158,8 +160,8 @@ jobs:
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 5
-                  versionName '1.4-fixed-controls'
+                  versionCode 7
+                  versionName '1.6-free-look'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -177,7 +179,7 @@ jobs:
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-          EOF
+EOF
 
           cat > $A/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -217,9 +219,9 @@ jobs:
 
               </application>
           </manifest>
-          EOF
+EOF
 
-          # ========== SetupActivity (Vista + mody) ==========
+          # ========== SetupActivity ==========
           cat > $A/java/org/quake3e/android/SetupActivity.java <<'EOF'
           package org.quake3e.android;
 
@@ -399,10 +401,7 @@ jobs:
 
               private void setProgress(String msg) {
                   runOnUiThread(() -> {
-                      StringBuilder sb = new StringBuilder();
-                      sb.append("Kopiowanie w toku...\n\n");
-                      sb.append(msg);
-                      status.setText(sb.toString());
+                      status.setText("Kopiowanie w toku...\n\n" + msg);
                   });
               }
 
@@ -490,7 +489,6 @@ jobs:
                       long totalBytes = 0;
                       long copiedBytes = 0;
 
-                      // najpierw policz rozmiar
                       for (Uri u : uris) {
                           long s = sizeOf(u);
                           if (s > 0) totalBytes += s;
@@ -502,7 +500,6 @@ jobs:
                               if (name == null) { done++; continue; }
                               if (!name.toLowerCase().endsWith(".pk3")) name = name + ".pk3";
 
-                              long fileSize = sizeOf(u);
                               final String fname = name;
                               final int cur = done + 1;
                               final long already = copiedBytes;
@@ -514,23 +511,19 @@ jobs:
 
                               try (InputStream in = getContentResolver().openInputStream(u);
                                    OutputStream out = new FileOutputStream(new File(dir, name))) {
-                                  if (in == null) { done++; continue; }
+                                  if (in == null) { donedone++; continue; }
                                   byte[] buf = new byte[65536];
                                   int n;
-                                  long fileCopied = 0;
                                   long lastUi = 0;
                                   while ((n = in.read(buf)) > 0) {
                                       out.write(buf, 0, n);
-                                      fileCopied += n;
                                       copiedBytes += n;
-                                      // odśwież co ~0.5 MB
                                       if (copiedBytes - lastUi > 512 * 1024) {
                                           lastUi = copiedBytes;
                                           final long cpy = copiedBytes;
-                                          final long fcpy = fileCopied;
                                           setProgress(String.format(
-                                              "Plik %d / %d\n%s  (%s)\n\nSkopiowano łącznie: %s / %s",
-                                              cur, total, fname, fmtMB(fcpy),
+                                              "Plik %d / %d\n%s\n\nSkopiowano łącznie: %s / %s",
+                                              cur, total, fname,
                                               fmtMB(cpy), fmtMB(totalBytes)));
                                       }
                                   }
@@ -612,11 +605,10 @@ jobs:
                           String id = c.getString(0);
                           String name = c.getString(1);
                           String mime = c.getString(2);
-                          long size = c.isNull(3) ? -1 : c.getLong(3);
 
                           Uri child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
 
-                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                          if (DocumentsContract.Document.MIME_TYPE__TYPE_DIR.equals(mime)) {
                               File sub = new File(destDir, name);
                               sub.mkdirs();
                               copyTreeRecursive(treeUri, child, sub, modName, copied, files);
@@ -656,15 +648,28 @@ jobs:
 
               private void shareLogs() {
                   File log = new File(dataDir(this), "stdout.log");
-                  if (!log.exists()) {
-                      refresh("Brak pliku logów.");
+                  if (!log.exists() || log.length() == 0) {
+                      refresh("Brak pliku logów albo jest pusty.");
                       return;
+                  }
+
+                  Intent share = new Intent(Intent.ACTION_SEND);
+                  share.setType("text/plain");
+                  share.putExtra(Intent.EXTRA_SUBJECT, "Quake3e Android log");
+                  share.putExtra(Intent.EXTRA_TEXT, "Log z Quake3e");
+                  share.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(log));
+                  share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                  try {
+                      startActivity(Intent.createChooser(share, "Wyślij logi"));
+                  } catch (Exception e) {
+                      refresh("Nie udało się wysłać logów: " + e.getMessage());
                   }
               }
           }
-          EOF
+EOF
 
-          # ========== TouchPad – stały joystick + nowy układ ==========
+          # ========== TouchPad – free look na prawej stronie ==========
           cat > $A/java/org/quake3e/android/TouchPad.java <<'EOF'
           package org.quake3e.android;
 
@@ -682,7 +687,7 @@ jobs:
                   void onEsc();
               }
 
-              private static final float SENS = 2.2f;
+              private static final float SENS = 2.4f;
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -714,14 +719,17 @@ jobs:
 
               private final boolean[] ks = new boolean[4];
 
-              // stały joystick
+              // stały joystick (lewa strona)
               private float joyCx, joyCy, joyR;
               private int movePtr = -1;
               private float mx, my;
 
-              // look (przy trzymaniu ognia)
-              private float fLastX, fLastY;
+              // free look (prawa strona ekranu)
+              private int lookPtr = -1;
+              private float lookLastX, lookLastY;
               private float accX, accY;
+
+              private int screenW;
 
               public TouchPad(Context ctx) {
                   super(ctx);
@@ -747,28 +755,26 @@ jobs:
 
               @Override
               protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  screenW = w;
                   float d = dp;
 
-                  // stały joystick – lewy dolny róg
+                  // stały joystick – lewy dolny
                   joyR = 68 * d;
                   joyCx = 110 * d;
                   joyCy = h - 130 * d;
                   mx = joyCx;
                   my = joyCy;
 
-                  // przyciski
                   Btn fire = new Btn("OGIEŃ", 0);
                   Btn jump = new Btn("SKOK", KeyEvent.KEYCODE_SPACE);
                   Btn crouch = new Btn("KUC", KeyEvent.KEYCODE_C);
                   Btn weapP = new Btn("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET);
                   Btn weapM = new Btn("BROŃ−", KeyEvent.KEYCODE_LEFT_BRACKET);
-                  Btn esc = new Btn("ESC", KeyEvent.KEYCODE_ESCAPE);
+                  ent = new Btn("ESC", KeyEvent.KEYCODE_ESCAPE);
 
-                  // lewa strona – broń
                   weapM.cx = 55 * d;   weapM.cy = h - 280 * d; weapM.r = 32 * d;
                   weapP.cx = 140 * d;  weapP.cy = h - 280 * d; weapP.r = 32 * d;
 
-                  // prawa strona – tylko akcje
                   esc.cx = w - 50 * d;   esc.cy = 48 * d;      esc.r = 28 * d;
                   fire.cx = w - 110 * d; fire.cy = h - 130 * d; fire.r = 58 * d;
                   jump.cx = w - 210 * d; jump.cy = h - 95 * d;  jump.r = 40 * d;
@@ -845,6 +851,15 @@ jobs:
                   }
               }
 
+              private boolean isOnButton(float x, float y) {
+                  for (Btn b : btns) {
+                      float dx = x - b.cx;
+                      float dy = y - b.cy;
+                      if (dx * dx + dy * dy <= b.r * b.r) return true;
+                  }
+                  return false;
+              }
+
               private void down(int id, float x, float y) {
                   // najpierw przyciski
                   for (Btn b : btns) {
@@ -852,36 +867,43 @@ jobs:
                       float dy = y - b.cy;
                       if (dx * dx + dy * dy <= b.r * b.r) {
                           b.pointer = id;
-                          if (b.key == 0) {
-                              fLastX = x;
-                              fLastY = y;
-                          }
                           press(b);
                           return;
                       }
                   }
 
-                  // stały joystick
+                  // joystick (lewa strona)
                   float dx = x - joyCx;
                   float dy = y - joyCy;
-                  if (dx * dx + dy * dy <= (joyR + 30 * dp) * (joyR + 30 * dp)) {
+                  if (dx * dx + dy * dy <= (joyR + 40 * dp) * (joyR + 40 * dp)) {
                       movePtr = id;
                       updateMoveFromStick(x, y);
+                      return;
+                  }
+
+                  // free look – prawa połowa ekranu (i nie na przycisku)
+                  if (x > screenW * 0.42f) {
+                      lookPtr = id;
+                      lookLastX = x;
+                      lookLastY = y;
                   }
               }
 
               private void move(int id, float x, float y) {
+                  // przyciski (szczególnie ogień – nic nie robimy przy ruchu)
                   for (Btn b : btns) {
-                      if (b.pointer == id && b.key == 0) {
-                          look(x - fLastX, y - fLastY);
-                          fLastX = x;
-                          fLastY = y;
-                          return;
-                      }
+                      if (b.pointer == id) return;
                   }
 
                   if (id == movePtr) {
                       updateMoveFromStick(x, y);
+                      return;
+                  }
+
+                  if (id == lookPtr) {
+                      look(x - lookLastX, y - lookLastY);
+                      lookLastX = x;
+                      lookLastY = y;
                   }
               }
 
@@ -899,6 +921,10 @@ jobs:
                       my = joyCy;
                       setMoveKeys(false, false, false, false);
                   }
+
+                  if (id == lookPtr) {
+                      lookPtr = -1;
+                  }
               }
 
               public void releaseAll() {
@@ -909,6 +935,7 @@ jobs:
                       }
                   }
                   movePtr = -1;
+                  lookPtr = -1;
                   mx = joyCx;
                   my = joyCy;
                   setMoveKeys(false, false, false, false);
@@ -942,11 +969,10 @@ jobs:
 
               @Override
               protected void onDraw(Canvas c) {
-                  // stały joystick – baza
+                  // joystick
                   c.drawCircle(joyCx, joyCy, joyR, basePaint);
                   c.drawCircle(joyCx, joyCy, joyR * 0.35f, ring);
 
-                  // gałka
                   fill.setStyle(Paint.Style.FILL);
                   fill.setColor(movePtr >= 0 ? 0xAAFFFFFF : 0x66FFFFFF);
                   c.drawCircle(mx, my, 28 * dp, fill);
@@ -954,9 +980,10 @@ jobs:
                   // przyciski
                   for (Btn b : btns) {
                       boolean pressed = b.pointer >= 0;
-                      fill.setColor(pressed ? 0x99FF4444 : 0x55FFFFFF);
-                      if (b.key == 0) { // ogień
+                      if (b.key == 0) {
                           fill.setColor(pressed ? 0xCCFF2222 : 0x88CC3333);
+                      } else {
+                          fill.setColor(pressed ? 0x99FF4444 : 0x55FFFFFF);
                       }
                       c.drawCircle(b.cx, b.cy, b.r, fill);
                       c.drawCircle(b.cx, b.cy, b.r, ring);
@@ -964,7 +991,7 @@ jobs:
                   }
               }
           }
-          EOF
+EOF
 
           # ========== Q3Activity ==========
           cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
@@ -1043,7 +1070,6 @@ jobs:
                       w.write("bind [ weapprev\n");
                       w.write("bind ] weapnext\n");
                       w.write("bind mouse1 +attack\n");
-                      // menu
                       w.write("bind UPARROW invprev\n");
                       w.write("bind DOWNARROW invnext\n");
                       w.write("bind ENTER invuse\n");
@@ -1111,7 +1137,7 @@ jobs:
                   runOnUiThread(() -> setGameMode(false));
               }
           }
-          EOF
+EOF
 
           # ========== Vista style ==========
           cat > $A/java/org/quake3e/android/Vista.java <<'EOF'
@@ -1167,7 +1193,6 @@ jobs:
                                 TextView status) {
                   float dp = c.getResources().getDisplayMetrics().density;
 
-                  // tło w stylu Aero / Vista
                   root.setBackground(new GradientDrawable(
                           GradientDrawable.Orientation.TL_BR,
                           new int[]{0xFF0A3A78, 0xFF1E6FB0, 0xFF7EC8F0}));
@@ -1192,7 +1217,7 @@ jobs:
                           g(0xCCFFFFFF, 0x88E6F4FF, 8 * dp, 0xDDFFFFFF, dp));
               }
           }
-          EOF
+EOF
 
       - name: Gradle build
         run: |
