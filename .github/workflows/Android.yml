@@ -118,8 +118,8 @@ jobs:
                   <activity android:name="org.quake3e.android.Q3Activity"
                       android:exported="true"
                       android:label="Quake3e"
-                      android:screenOrientation="sensorLandscape"
-                      android:launchMode="singleInstance"
+                      android:screenOrientation="horizontal"
+                      android:launchMode="b"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
               </application>
@@ -673,6 +673,7 @@ jobs:
                   pad = new TouchPad(this);
                   pad.setListener(this);
                   pad.setVisibility(View.GONE);
+                  overlay.setRotation(90f);
                   overlay.addView(pad, new FrameLayout.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
