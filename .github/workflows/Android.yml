@@ -20,6 +20,8 @@ jobs:
 
       - name: Quake3e
         run: |
+          set -o pipefail
+          sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
             USE_SDL=1 USE_CURL=0 USE_LOCAL_HEADERS=1 \
