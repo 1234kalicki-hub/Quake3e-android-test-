@@ -117,7 +117,7 @@ jobs:
                   <activity android:name="org.quake3e.android.Q3Activity"
                       android:exported="false"
                       android:label="Quake3e"
-                      android:screenOrientation="Landscape"
+                      android:screenOrientation="sensorLandscape"
                       android:launchMode="singleInstance"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
