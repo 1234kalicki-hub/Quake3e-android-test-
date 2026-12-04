@@ -247,6 +247,7 @@ jobs:
           import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
+          import java.util.concurrent.atomic.AtomicLong;
 
           public class SetupActivity extends Activity {
               private static final int REQ_PICK_PK3 = 1;
@@ -334,8 +335,10 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
-                  refresh(null);
-                  refreshMods();
+                  if (!busy) {
+                      refresh(null);
+                      refreshMods();
+                  }
               }
 
               private void refreshMods() {
@@ -394,6 +397,15 @@ jobs:
                   btnMod.setEnabled(!busy);
               }
 
+              private void setProgress(String msg) {
+                  runOnUiThread(() -> {
+                      StringBuilder sb = new StringBuilder();
+                      sb.append("Kopiowanie w toku...\n\n");
+                      sb.append(msg);
+                      status.setText(sb.toString());
+                  });
+              }
+
               private void pickPk3() {
                   Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                   i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -442,28 +454,90 @@ jobs:
                   return u.getLastPathSegment();
               }
 
+              private long sizeOf(Uri u) {
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(u, null, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          int i = c.getColumnIndex(OpenableColumns.SIZE);
+                          if (i >= 0) return c.getLong(i);
+                      }
+                  } catch (Exception e) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return -1;
+              }
+
+              private static String fmtMB(long bytes) {
+                  if (bytes < 0) return "?";
+                  return String.format("%.1f MB", bytes / 1048576.0);
+              }
+
               private void copyPk3Files(final ArrayList<Uri> uris) {
                   busy = true;
-                  refresh("Kopiuję pliki...");
+                  btnPlay.setEnabled(false);
+                  btnCopy.setEnabled(false);
+                  btnMod.setEnabled(false);
+                  setProgress("Przygotowuję...");
 
                   new Thread(() -> {
                       File dir = new File(dataDir(this), "baseq3");
                       dir.mkdirs();
                       String result = "Gotowe.";
+                      int total = uris.size();
+                      int done = 0;
+                      long totalBytes = 0;
+                      long copiedBytes = 0;
+
+                      // najpierw policz rozmiar
+                      for (Uri u : uris) {
+                          long s = sizeOf(u);
+                          if (s > 0) totalBytes += s;
+                      }
+
                       try {
                           for (Uri u : uris) {
                               String name = nameOf(u);
-                              if (name == null) continue;
+                              if (name == null) { done++; continue; }
                               if (!name.toLowerCase().endsWith(".pk3")) name = name + ".pk3";
+
+                              long fileSize = sizeOf(u);
+                              final String fname = name;
+                              final int cur = done + 1;
+                              final long already = copiedBytes;
+
+                              setProgress(String.format(
+                                  "Plik %d / %d\n%s\n\nSkopiowano: %s / %s",
+                                  cur, total, fname,
+                                  fmtMB(already), fmtMB(totalBytes)));
 
                               try (InputStream in = getContentResolver().openInputStream(u);
                                    OutputStream out = new FileOutputStream(new File(dir, name))) {
-                                  if (in == null) continue;
+                                  if (in == null) { done++; continue; }
                                   byte[] buf = new byte[65536];
                                   int n;
-                                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                  long fileCopied = 0;
+                                  long lastUi = 0;
+                                  while ((n = in.read(buf)) > 0) {
+                                      out.write(buf, 0, n);
+                                      fileCopied += n;
+                                      copiedBytes += n;
+                                      // odśwież co ~0.5 MB
+                                      if (copiedBytes - lastUi > 512 * 1024) {
+                                          lastUi = copiedBytes;
+                                          final long cpy = copiedBytes;
+                                          final long fcpy = fileCopied;
+                                          setProgress(String.format(
+                                              "Plik %d / %d\n%s  (%s)\n\nSkopiowano łącznie: %s / %s",
+                                              cur, total, fname, fmtMB(fcpy),
+                                              fmtMB(cpy), fmtMB(totalBytes)));
+                                      }
+                                  }
                               }
+                              done++;
                           }
+                          result = String.format("Gotowe. Skopiowano %d plików (%s).", done, fmtMB(copiedBytes));
                       } catch (Exception e) {
                           result = "Błąd: " + e.getMessage();
                       }
@@ -472,13 +546,17 @@ jobs:
                       runOnUiThread(() -> {
                           busy = false;
                           refresh(finalResult);
+                          refreshMods();
                       });
                   }).start();
               }
 
               private void copyModTree(Uri treeUri) {
                   busy = true;
-                  refresh("Kopiuję moda...");
+                  btnPlay.setEnabled(false);
+                  btnCopy.setEnabled(false);
+                  btnMod.setEnabled(false);
+                  setProgress("Skanuję folder moda...");
 
                   new Thread(() -> {
                       String result;
@@ -490,8 +568,15 @@ jobs:
                           File dest = new File(dataDir(this), folderName);
                           dest.mkdirs();
 
-                          copyTreeRecursive(treeUri, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId), dest);
-                          result = "Mod \"" + folderName + "\" skopiowany.";
+                          AtomicLong copied = new AtomicLong(0);
+                          AtomicLong files = new AtomicLong(0);
+
+                          copyTreeRecursive(treeUri,
+                                  DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+                                  dest, folderName, copied, files);
+
+                          result = String.format("Mod \"%s\" skopiowany.\nPlików: %d  (%s)",
+                                  folderName, files.get(), fmtMB(copied.get()));
                           selectedMod = folderName;
                       } catch (Exception e) {
                           result = "Błąd kopiowania moda: " + e.getMessage();
@@ -506,11 +591,18 @@ jobs:
                   }).start();
               }
 
-              private void copyTreeRecursive(Uri treeUri, Uri docUri, File destDir) throws Exception {
-                  Cursor c = getContentResolver().query(docUri,
-                          new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+              private void copyTreeRecursive(Uri treeUri, Uri docUri, File destDir,
+                                             String modName, AtomicLong copied, AtomicLong files) throws Exception {
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,
+                          DocumentsContract.getDocumentId(docUri));
+
+                  Cursor c = getContentResolver().query(children,
+                          new String[]{
+                                  DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                                   DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                                  DocumentsContract.Document.COLUMN_MIME_TYPE},
+                                  DocumentsContract.Document.COLUMN_MIME_TYPE,
+                                  DocumentsContract.Document.COLUMN_SIZE
+                          },
                           null, null, null);
 
                   if (c == null) return;
@@ -520,21 +612,41 @@ jobs:
                           String id = c.getString(0);
                           String name = c.getString(1);
                           String mime = c.getString(2);
+                          long size = c.isNull(3) ? -1 : c.getLong(3);
 
                           Uri child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
 
                           if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                               File sub = new File(destDir, name);
                               sub.mkdirs();
-                              copyTreeRecursive(treeUri, child, sub);
+                              copyTreeRecursive(treeUri, child, sub, modName, copied, files);
                           } else {
+                              final String fname = name;
+                              final long already = copied.get();
+                              final long fileCount = files.get() + 1;
+
+                              setProgress(String.format(
+                                  "Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
+                                  modName, fileCount, fname, fmtMB(already)));
+
                               try (InputStream in = getContentResolver().openInputStream(child);
                                    OutputStream out = new FileOutputStream(new File(destDir, name))) {
                                   if (in == null) continue;
                                   byte[] buf = new byte[65536];
                                   int n;
-                                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                  long lastUi = 0;
+                                  while ((n = in.read(buf)) > 0) {
+                                      out.write(buf, 0, n);
+                                      long now = copied.addAndGet(n);
+                                      if (now - lastUi > 512 * 1024) {
+                                          lastUi = now;
+                                          setProgress(String.format(
+                                              "Mod: %s\nPlik %d: %s\n\nSkopiowano: %s",
+                                              modName, fileCount, fname, fmtMB(now)));
+                                      }
+                                  }
                               }
+                              files.incrementAndGet();
                           }
                       }
                   } finally {
@@ -550,6 +662,8 @@ jobs:
                   }
               }
           }
+          EOF
+
           EOF
 
           # ========== TouchPad – stały joystick + nowy układ ==========
