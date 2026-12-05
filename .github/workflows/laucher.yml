@@ -1,0 +1,2339 @@
+name: quaketest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: SDL2 for Android
+        run: |
+          curl -L -o sdl.zip https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.28.5.zip
+          unzip -q sdl.zip
+          grep -rl ALooper_pollAll SDL-release-2.28.5/src | xargs -r sed -i 's/ALooper_pollAll/ALooper_pollOnce/g'
+
+          cmake -S SDL-release-2.28.5 -B sdlbuild \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DSDL_STATIC=OFF
+
+          cmake --build sdlbuild -j4
+
+      - name: GL and X11 headers only
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgl-dev libegl-dev libx11-dev x11proto-dev
+
+          mkdir glinc
+          cp -r /usr/include/GL glinc/
+          cp -r /usr/include/X11 glinc/
+          cp -r /usr/include/KHR glinc/ || true
+
+      - name: Quake3e to libmain.so
+        shell: bash
+        run: |
+          set -o pipefail
+
+          export CPATH=$PWD/glinc
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+
+          sed -i 's#-I/usr/local/include##g; s#-I/usr/include##g' Makefile
+          sed -i 's#-fvisibility=hidden#-fPIC -fvisibility=default -Dmain=SDL_main#g' Makefile
+
+          # Android Vulkan fix
+          python3 - <<'PY'
+          p = 'code/renderervk/vk.c'
+          s = open(p).read()
+
+          a1 = "\tvk.clearAttachment = qtrue;\n"
+          fix1 = (
+          "\t// Android: panel is rotated relative to the window. Render upright and let\n"
+          "\t// the compositor rotate, instead of using the pre-rotated extent.\n"
+          "\tif ( surface_caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR\n"
+          "\t\t&& ( surface_caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ) ) {\n"
+          "\t\timage_extent.width = MIN( surface_caps.maxImageExtent.width, MAX( surface_caps.minImageExtent.width, (uint32_t) glConfig.vidWidth ) );\n"
+          "\t\timage_extent.height = MIN( surface_caps.maxImageExtent.height, MAX( surface_caps.minImageExtent.height, (uint32_t) glConfig.vidHeight ) );\n"
+          "\t\tsurface_caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n"
+          "\t}\n\n"
+          )
+          assert s.count(a1) == 1, 'a1 %d' % s.count(a1)
+          s = s.replace(a1, fix1 + a1)
+
+          a2 = "\t\tcase VK_SUCCESS:\n\t\t\tbreak;\n\t\tcase VK_SUBOPTIMAL_KHR:\n\t\tcase VK_ERROR_OUT_OF_DATE_KHR:\n"
+          fix2 = "\t\tcase VK_SUCCESS:\n\t\tcase VK_SUBOPTIMAL_KHR:\n\t\t\tbreak;\n\t\tcase VK_ERROR_OUT_OF_DATE_KHR:\n"
+          assert s.count(a2) == 1, 'a2 %d' % s.count(a2)
+          s = s.replace(a2, fix2)
+
+          open(p, 'w').write(s)
+          print("vk.c patched")
+
+          # Save q3config.cfg as soon as settings change (not only on clean quit)
+          q = 'code/qcommon/qcommon.h'
+          t = open(q).read()
+          assert t.count('#define DELAY_WRITECONFIG') == 1, 'DELAY_WRITECONFIG'
+          t = t.replace('#define DELAY_WRITECONFIG', '//#define DELAY_WRITECONFIG')
+          open(q, 'w').write(t)
+          print("config write patched")
+          PY
+
+          # make będzie krzyczał na undefined symbol: main – to normalne przy -Dmain=SDL_main
+          make -j4 ARCH=aarch64 CC=$TC/aarch64-linux-android24-clang \
+            USE_SDL=1 USE_CURL=0 USE_LOCAL_HEADERS=1 \
+            USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0 \
+            SDL_INCLUDE="-I$PWD/SDL-release-2.28.5/include" \
+            SDL_LIBS="-L$PWD/sdlbuild -lSDL2" \
+            2>&1 | tee build.log || true
+
+          OBJS=$(find build/release-linux-aarch64 -name '*.o')
+
+          if [ -z "$OBJS" ]; then
+            echo "ERROR: No object files found!"
+            cat build.log
+            exit 1
+          fi
+
+          echo "Creating libmain.so"
+
+          $TC/aarch64-linux-android24-clang -shared \
+            -o libmain.so $OBJS \
+            -L$PWD/sdlbuild -lSDL2 \
+            -lm -ldl -llog -landroid \
+            -Wl,--no-undefined \
+            2>&1 | tee -a build.log
+
+          file libmain.so
+
+      - name: APK project
+        run: |
+          A=apk/app/src/main
+
+          mkdir -p $A/jniLibs/arm64-v8a
+          mkdir -p $A/java/org/libsdl/app
+          mkdir -p $A/java/org/quake3e/android
+
+          cp libmain.so $A/jniLibs/arm64-v8a/
+          cp sdlbuild/*.so $A/jniLibs/arm64-v8a/
+
+          cp SDL-release-2.28.5/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
+
+          sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 32L * 1024 * 1024)/' $A/java/org/libsdl/app/SDLActivity.java
+
+          cat > apk/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "Quake3eAndroid"
+          include ':app'
+          EOF
+
+          cat > apk/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > apk/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'org.quake3e.android'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'org.quake3e.android'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 13
+                  versionName '2.2-ikona-skorka-motyw'
+
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
+
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > $A/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+
+              <application
+                  android:label="quaketest"
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:extractNativeLibs="true">
+
+                  <activity
+                      android:name="org.quake3e.android.SetupActivity"
+                      android:exported="true"
+                      android:label="quaketest"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize"
+                      android:theme="@android:style/Theme.Material.NoActionBar">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name="org.quake3e.android.Q3Activity"
+                      android:exported="true"
+                      android:label="quaketest"
+                      android:screenOrientation="landscape"
+                      android:launchMode="standard"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
+
+                            <activity
+                                android:name="org.quake3e.android.CfgActivity"
+                                android:exported="false"
+                                android:label="Edytuj cfg"
+                                android:windowSoftInputMode="adjustResize"
+                                android:theme="@android:style/Theme.Material.NoActionBar"/>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat > $A/java/org/quake3e/android/CfgActivity.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.app.Activity;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class CfgActivity extends Activity {
+              private File file;
+              private EditText edit;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+
+                  String path = getIntent().getStringExtra("path");
+                  if (path == null) {
+                      finish();
+                      return;
+                  }
+                  file = new File(path);
+
+                  float dp = getResources().getDisplayMetrics().density;
+                  int pad = (int) (8 * dp);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+
+                  TextView title = new TextView(this);
+                  title.setText(file.getParentFile().getName() + "/" + file.getName());
+                  title.setTextSize(15);
+
+                  Button save = new Button(this);
+                  save.setText("ZAPISZ");
+                  save.setOnClickListener(v -> save());
+
+                  Button cancel = new Button(this);
+                  cancel.setText("ANULUJ");
+                  cancel.setOnClickListener(v -> finish());
+
+                  bar.addView(title, new LinearLayout.LayoutParams(0,
+                      LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  bar.addView(save);
+                  bar.addView(cancel);
+
+                  TextView hint = new TextView(this);
+                  hint.setText("Edytuj, gdy gra jest zamknięta. Zmiany działają od następnego uruchomienia.");
+                  hint.setTextSize(12);
+
+                  edit = new EditText(this);
+                  edit.setTypeface(Typeface.MONOSPACE);
+                  edit.setTextSize(13);
+                  edit.setGravity(Gravity.TOP | Gravity.START);
+                  edit.setInputType(InputType.TYPE_CLASS_TEXT
+                      | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  edit.setText(read());
+
+                  root.addView(bar);
+                  root.addView(hint);
+                  root.addView(edit, new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  setContentView(root);
+              }
+
+              private String read() {
+                  if (!file.exists()) return "";
+                  try (InputStream in = new FileInputStream(file)) {
+                      ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int r;
+                      while ((r = in.read(buf)) > 0) bos.write(buf, 0, r);
+                      return new String(bos.toByteArray(), "UTF-8");
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              private void save() {
+                  try {
+                      File dir = file.getParentFile();
+                      if (dir != null) dir.mkdirs();
+                      try (OutputStream out = new FileOutputStream(file, false)) {
+                          out.write(edit.getText().toString().getBytes("UTF-8"));
+                      }
+                      Toast.makeText(this, "Zapisano", Toast.LENGTH_SHORT).show();
+                      finish();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Błąd zapisu: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+              }
+          }
+          EOF
+
+          # ========== SetupActivity ==========
+          cat > $A/java/org/quake3e/android/SetupActivity.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.content.pm.ActivityInfo;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Color;
+          import android.graphics.drawable.BitmapDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.provider.OpenableColumns;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.AdapterView;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class SetupActivity extends Activity {
+              private static final int REQ_PICK_PK3 = 1;
+              private static final int REQ_PICK_MOD = 2;
+              private static final int REQ_PICK_SKIN = 3;
+              private static final String NO_MOD = "baseq3 (bez moda)";
+
+              private static final String[] THEME_NAMES = { "Quake", "Ciemny", "Jasny" };
+              private static final int[] T_BG = { 0xFF1B1511, 0xFF121212, 0xFFF2F2F2 };
+              private static final int[] T_PANEL = { 0xFF2A211B, 0xFF1E1E1E, 0xFFFFFFFF };
+              private static final int[] T_TEXT = { 0xFFEFE3D3, 0xFFEEEEEE, 0xFF202020 };
+              private static final int[] T_ACC = { 0xFFD9641A, 0xFF3D8BFD, 0xFF1565C0 };
+
+              private TextView status;
+              private Button btnPlay, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog;
+              private final List<Button> allButtons = new ArrayList<>();
+              private TextView modLabel;
+              private ScrollView scroll;
+              private int theme = 0;
+              private Spinner modSpinner;
+              private volatile boolean busy = false;
+              private String selectedMod = "";
+
+              static File dataDir(Activity a) {
+                  File d = a.getExternalFilesDir(null);
+                  return d != null ? d : a.getFilesDir();
+              }
+
+              private void saveMod() {
+                  getSharedPreferences("q3", MODE_PRIVATE)
+                      .edit().putString("mod", selectedMod).apply();
+              }
+
+              private Button makeButton(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(l);
+                  allButtons.add(b);
+                  return b;
+              }
+
+              private int dp(float v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private LinearLayout.LayoutParams lp() {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  p.topMargin = dp(8);
+                  return p;
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+
+                  selectedMod = getSharedPreferences("q3", MODE_PRIVATE).getString("mod", "");
+                  theme = getSharedPreferences("q3", MODE_PRIVATE).getInt("theme", 0) % 3;
+
+                  float dp = getResources().getDisplayMetrics().density;
+                  int pad = (int) (16 * dp);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  btnPlay = makeButton("GRAJ", v -> {
+                      Intent i = new Intent(this, Q3Activity.class);
+                      if (!selectedMod.isEmpty()) i.putExtra("mod", selectedMod);
+                      startActivity(i);
+                  });
+                  btnCopy = makeButton("Kopiuj pliki gry (.pk3)", v -> pickPk3());
+                  btnMod = makeButton("Dodaj moda (folder)", v -> pickModFolder());
+                  btnCfg = makeButton("Edytuj cfg", v -> editCfg());
+                  btnSkin = makeButton("Skórka sterowania (PNG)", v -> skinMenu());
+                  btnTheme = makeButton("Motyw", v -> {
+                      theme = (theme + 1) % 3;
+                      getSharedPreferences("q3", MODE_PRIVATE).edit().putInt("theme", theme).apply();
+                      applyTheme();
+                  });
+                  btnLog = makeButton("Wyślij logi", v -> shareLogs());
+
+                  modLabel = new TextView(this);
+                  modLabel.setText("Mod:");
+                  modLabel.setTextSize(15);
+                  modLabel.setPadding(0, pad, 0, 0);
+
+                  modSpinner = new Spinner(this);
+                  modSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override
+                      public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          String item = (String) p.getItemAtPosition(pos);
+                          selectedMod = NO_MOD.equals(item) ? "" : item;
+                          saveMod();
+                          btnPlay.setText(selectedMod.isEmpty() ? "GRAJ" : "GRAJ: " + selectedMod);
+                      }
+
+                      @Override
+                      public void onNothingSelected(AdapterView<?> p) {
+                      }
+                  });
+
+                  status = new TextView(this);
+                  status.setTextSize(15);
+                  status.setPadding(0, pad, 0, 0);
+
+                  root.addView(btnPlay, lp());
+                  root.addView(modLabel);
+                  root.addView(modSpinner);
+                  root.addView(btnCopy, lp());
+                  root.addView(btnMod, lp());
+                  root.addView(btnCfg, lp());
+                  root.addView(btnSkin, lp());
+                  root.addView(btnTheme, lp());
+                  root.addView(btnLog, lp());
+                  root.addView(status);
+
+                  scroll = new ScrollView(this);
+                  scroll.addView(root);
+                  setContentView(scroll);
+
+                  applyTheme();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (!busy) {
+                      refresh(null);
+                      applyTheme();
+                  }
+              }
+
+              private void refreshMods() {
+                  List<String> items = new ArrayList<>();
+                  items.add(NO_MOD);
+
+                  File[] files = dataDir(this).listFiles();
+                  if (files != null) {
+                      Arrays.sort(files);
+                      for (File f : files) {
+                          String n = f.getName();
+                          if (f.isDirectory() && !n.equals("baseq3") && !n.equals("skin") && !n.startsWith(".")) {
+                              items.add(n);
+                          }
+                      }
+                  }
+
+                  final int tx = T_TEXT[theme];
+                  final int dd = T_PANEL[theme];
+                  modSpinner.setAdapter(new ArrayAdapter<String>(this,
+                      android.R.layout.simple_spinner_dropdown_item, items) {
+                      @Override
+                      public View getView(int p, View cv, ViewGroup parent) {
+                          View v = super.getView(p, cv, parent);
+                          ((TextView) v).setTextColor(tx);
+                          return v;
+                      }
+
+                      @Override
+                      public View getDropDownView(int p, View cv, ViewGroup parent) {
+                          View v = super.getDropDownView(p, cv, parent);
+                          ((TextView) v).setTextColor(tx);
+                          v.setBackgroundColor(dd);
+                          return v;
+                      }
+                  });
+
+                  int idx = items.indexOf(selectedMod.isEmpty() ? NO_MOD : selectedMod);
+                  modSpinner.setSelection(idx >= 0 ? idx : 0);
+              }
+
+              private static int countPk3(File dir) {
+                  int n = 0;
+                  File[] fs = dir.listFiles();
+                  if (fs != null) {
+                      for (File f : fs) {
+                          if (f.getName().endsWith(".pk3")) n++;
+                      }
+                  }
+                  return n;
+              }
+
+              private void refresh(String extra) {
+                  File dir = new File(dataDir(this), "baseq3");
+                  dir.mkdirs();
+
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("Folder gry:\n").append(dir.getAbsolutePath()).append("\n\n");
+
+                  File[] fs = dir.listFiles();
+                  if (fs != null) Arrays.sort(fs);
+
+                  boolean pak0 = false;
+                  List<String> missing = new ArrayList<>();
+
+                  for (int i = 0; i <= 8; i++) {
+                      File f = new File(dir, "pak" + i + ".pk3");
+                      if (f.exists() && f.length() > 0) {
+                          sb.append(f.getName()).append("  ")
+                              .append(f.length() / 1048576).append(" MB\n");
+                          if (i == 0) pak0 = true;
+                      } else {
+                          missing.add("pak" + i + ".pk3");
+                      }
+                  }
+
+                  if (fs != null) {
+                      for (File f : fs) {
+                          String n = f.getName();
+                          if (n.endsWith(".pk3") && !n.matches("pak[0-8]\\.pk3")) {
+                              sb.append(n).append("  ").append(f.length() / 1048576).append(" MB\n");
+                          }
+                      }
+                  }
+
+                  if (!missing.isEmpty()) {
+                      sb.append("\nBrakuje: ").append(String.join(", ", missing)).append("\n");
+                      sb.append("Quake 3 wymaga kompletu pak0 - pak8.\n");
+                  }
+
+                  if (!selectedMod.isEmpty()) {
+                      File md = new File(dataDir(this), selectedMod);
+                      sb.append("\nMod: ").append(selectedMod)
+                          .append(" (").append(countPk3(md)).append(" plików pk3)\n");
+                  }
+
+                  if (extra != null) sb.append("\n").append(extra);
+
+                  status.setText(sb.toString());
+                  btnPlay.setEnabled(pak0 && !busy);
+                  btnCopy.setEnabled(!busy);
+                  btnMod.setEnabled(!busy);
+                  btnCfg.setEnabled(!busy);
+                  btnSkin.setEnabled(!busy);
+              }
+
+              private void setProgress(final String msg) {
+                  runOnUiThread(() -> status.setText("Kopiowanie w toku...\n\n" + msg));
+              }
+
+              private void pickPk3() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ_PICK_PK3);
+              }
+
+              private void pickModFolder() {
+                  startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_MOD);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null) return;
+
+                  if (req == REQ_PICK_PK3) {
+                      ArrayList<Uri> uris = new ArrayList<>();
+                      ClipData cd = data.getClipData();
+                      if (cd != null) {
+                          for (int i = 0; i < cd.getItemCount(); i++) {
+                              uris.add(cd.getItemAt(i).getUri());
+                          }
+                      } else if (data.getData() != null) {
+                          uris.add(data.getData());
+                      }
+                      if (!uris.isEmpty()) copyFiles(uris, "baseq3");
+                  } else if (req == REQ_PICK_SKIN) {
+                      ArrayList<Uri> uris = new ArrayList<>();
+                      ClipData cd = data.getClipData();
+                      if (cd != null) {
+                          for (int i = 0; i < cd.getItemCount(); i++) {
+                              uris.add(cd.getItemAt(i).getUri());
+                          }
+                      } else if (data.getData() != null) {
+                          uris.add(data.getData());
+                      }
+                      if (!uris.isEmpty()) copyFiles(uris, "skin");
+                  } else if (req == REQ_PICK_MOD) {
+                      Uri tree = data.getData();
+                      if (tree != null) copyModTree(tree);
+                  }
+              }
+
+              private String nameOf(Uri u) {
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(u, null, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (i >= 0) return c.getString(i);
+                      }
+                  } catch (Exception e) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return u.getLastPathSegment();
+              }
+
+              // Copies one document to a file and reports progress. cnt[0] = total bytes.
+              private void copyStream(Uri uri, File out, String label, long[] cnt) throws Exception {
+                  try (InputStream in = getContentResolver().openInputStream(uri);
+                       OutputStream os = new FileOutputStream(out)) {
+                      if (in == null) throw new Exception("Nie można otworzyć: " + label);
+
+                      byte[] buf = new byte[1 << 20];
+                      int r;
+                      long sinceUi = 0;
+
+                      while ((r = in.read(buf)) > 0) {
+                          os.write(buf, 0, r);
+                          cnt[0] += r;
+                          sinceUi += r;
+
+                          if (sinceUi > (8L << 20)) {
+                              sinceUi = 0;
+                              setProgress(label + "\nSkopiowano łącznie: " + (cnt[0] >> 20) + " MB");
+                          }
+                      }
+                  }
+              }
+
+              private void copyFiles(final ArrayList<Uri> uris, final String sub) {
+                  busy = true;
+                  refresh("Kopiuję...");
+
+                  new Thread(() -> {
+                      File dir = new File(dataDir(this), sub);
+                      dir.mkdirs();
+
+                      String result;
+                      long[] cnt = new long[1];
+
+                      try {
+                          int n = 0;
+
+                          for (Uri u : uris) {
+                              String name = nameOf(u);
+                              if (name == null) continue;
+
+                              // Linux is case sensitive: PAK0.PK3 -> pak0.pk3
+                              name = name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
+                              n++;
+
+                              copyStream(u, new File(dir, name),
+                                  "Plik " + n + " / " + uris.size() + ": " + name, cnt);
+                          }
+
+                          result = "Gotowe. Skopiowano " + n + " plików (" + (cnt[0] >> 20) + " MB).";
+                      } catch (Exception e) {
+                          result = "Błąd kopiowania: " + e;
+                      }
+
+                      final String res = result;
+                      runOnUiThread(() -> {
+                          busy = false;
+                          refresh(res);
+                          applyTheme();
+                      });
+                  }).start();
+              }
+
+              private void copyModTree(final Uri tree) {
+                  busy = true;
+                  refresh("Skanuję folder moda...");
+
+                  new Thread(() -> {
+                      String result;
+                      String folder = "";
+
+                      try {
+                          String docId = DocumentsContract.getTreeDocumentId(tree);
+
+                          // "primary:Download/sonora/osp" -> "osp"
+                          folder = docId;
+                          int c = folder.lastIndexOf(':');
+                          if (c >= 0) folder = folder.substring(c + 1);
+                          int s = folder.lastIndexOf('/');
+                          if (s >= 0) folder = folder.substring(s + 1);
+                          folder = folder.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
+
+                          if (folder.isEmpty()) {
+                              throw new Exception("Wybierz folder moda, a nie cały magazyn.");
+                          }
+                          if (folder.equals("baseq3")) {
+                              throw new Exception("To jest baseq3. Pliki pk3 gry kopiuj przyciskiem Kopiuj pliki gry.");
+                          }
+
+                          File dest = new File(dataDir(this), folder);
+                          dest.mkdirs();
+
+                          long[] cnt = new long[2]; // [0] bytes, [1] files
+                          copyTree(tree, docId, dest, folder, cnt);
+
+                          selectedMod = folder;
+                          saveMod();
+
+                          result = "Mod \"" + folder + "\" skopiowany.\nPlików: " + cnt[1]
+                              + "  (" + (cnt[0] >> 20) + " MB)";
+                      } catch (Exception e) {
+                          result = "Błąd kopiowania moda: " + e.getMessage();
+                      }
+
+                      final String res = result;
+                      runOnUiThread(() -> {
+                          busy = false;
+                          refresh(res);
+                          refreshMods();
+                      });
+                  }).start();
+              }
+
+              private void copyTree(Uri tree, String parentDocId, File destDir,
+                                    String modName, long[] cnt) throws Exception {
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId);
+
+                  Cursor c = getContentResolver().query(children,
+                      new String[] {
+                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                          DocumentsContract.Document.COLUMN_MIME_TYPE
+                      }, null, null, null);
+
+                  if (c == null) return;
+
+                  try {
+                      while (c.moveToNext()) {
+                          String id = c.getString(0);
+                          String name = c.getString(1);
+                          String mime = c.getString(2);
+                          if (id == null || name == null) continue;
+
+                          // Linux is case sensitive: lower-case everything
+                          String lname = name.toLowerCase(Locale.ROOT);
+
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                              File sub = new File(destDir, lname);
+                              sub.mkdirs();
+                              copyTree(tree, id, sub, modName, cnt);
+                          } else {
+                              Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                              copyStream(doc, new File(destDir, lname),
+                                  "Mod: " + modName + "\nPlik " + (cnt[1] + 1) + ": " + lname, cnt);
+                              cnt[1]++;
+                          }
+                      }
+                  } finally {
+                      c.close();
+                  }
+              }
+
+              private void collectCfg(File dir, String label, List<File> files, List<String> names) {
+                  File[] fs = dir.listFiles();
+                  if (fs == null) return;
+                  Arrays.sort(fs);
+                  for (File f : fs) {
+                      if (f.isFile() && f.getName().endsWith(".cfg")) {
+                          files.add(f);
+                          names.add(label + "/" + f.getName());
+                      }
+                  }
+              }
+
+              private void editCfg() {
+                  final List<File> files = new ArrayList<>();
+                  final List<String> names = new ArrayList<>();
+
+                  collectCfg(new File(dataDir(this), "baseq3"), "baseq3", files, names);
+                  if (!selectedMod.isEmpty()) {
+                      collectCfg(new File(dataDir(this), selectedMod), selectedMod, files, names);
+                  }
+
+                  File auto = new File(dataDir(this), "baseq3/autoexec.cfg");
+                  if (!auto.exists()) {
+                      files.add(auto);
+                      names.add("baseq3/autoexec.cfg (nowy)");
+                  }
+
+                  new AlertDialog.Builder(this)
+                      .setTitle("Edytuj plik cfg")
+                      .setItems(names.toArray(new String[0]), (dlg, which) -> {
+                          Intent i = new Intent(this, CfgActivity.class);
+                          i.putExtra("path", files.get(which).getAbsolutePath());
+                          startActivity(i);
+                      })
+                      .show();
+              }
+
+              // ------------------------------------------------------------ skorka i motyw
+
+              private GradientDrawable rect(int color) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(10));
+                  return g;
+              }
+
+              private void styleButton(Button b) {
+                  int acc = T_ACC[theme];
+                  int dark = Color.rgb((int) (Color.red(acc) * 0.75f),
+                      (int) (Color.green(acc) * 0.75f), (int) (Color.blue(acc) * 0.75f));
+
+                  StateListDrawable sl = new StateListDrawable();
+                  sl.addState(new int[] { -android.R.attr.state_enabled }, rect(0x66808080));
+                  sl.addState(new int[] { android.R.attr.state_pressed }, rect(dark));
+                  sl.addState(new int[] {}, rect(acc));
+
+                  b.setBackground(sl);
+                  b.setTextColor(0xFFFFFFFF);
+                  b.setStateListAnimator(null);
+              }
+
+              private Bitmap loadBackground() {
+                  try {
+                      File f = new File(new File(dataDir(this), "skin"), "background.png");
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      if (f.exists()) {
+                          o.inJustDecodeBounds = true;
+                          BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                          int s = 1;
+                          while (Math.max(o.outWidth, o.outHeight) / s > 1600) s *= 2;
+                          o.inJustDecodeBounds = false;
+                          o.inSampleSize = s;
+                          return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                      }
+                      return BitmapFactory.decodeStream(getAssets().open("skin/background.png"));
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private void applyTheme() {
+                  int bg = T_BG[theme];
+                  int tx = T_TEXT[theme];
+
+                  Bitmap img = loadBackground();
+                  if (img != null) {
+                      scroll.setBackground(new BitmapDrawable(getResources(), img));
+                  } else {
+                      scroll.setBackgroundColor(bg);
+                  }
+
+                  status.setTextColor(tx);
+                  modLabel.setTextColor(tx);
+                  for (Button b : allButtons) styleButton(b);
+                  btnTheme.setText("Motyw: " + THEME_NAMES[theme]);
+
+                  getWindow().setStatusBarColor(bg);
+                  getWindow().setNavigationBarColor(bg);
+
+                  refreshMods();
+              }
+
+              private void skinMenu() {
+                  String[] items = {
+                      "Wczytaj obrazki PNG (z telefonu)",
+                      "Usuń wczytaną skórkę",
+                      "Pokaż nazwy plików"
+                  };
+                  new AlertDialog.Builder(this)
+                      .setTitle("Skórka sterowania")
+                      .setItems(items, (dlg, which) -> {
+                          if (which == 0) {
+                              pickSkin();
+                          } else if (which == 1) {
+                              clearSkin();
+                          } else {
+                              showSkinHelp();
+                          }
+                      })
+                      .show();
+              }
+
+              private void pickSkin() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("image/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ_PICK_SKIN);
+              }
+
+              private void clearSkin() {
+                  File[] fs = new File(dataDir(this), "skin").listFiles();
+                  int n = 0;
+                  if (fs != null) {
+                      for (File f : fs) {
+                          if (f.delete()) n++;
+                      }
+                  }
+                  refresh("Usunięto plików skórki: " + n);
+                  applyTheme();
+              }
+
+              private void showSkinHelp() {
+                  String msg = "Wczytane pliki trafiają do folderu skin w katalogu gry. "
+                      + "Nazwy (małe litery, .png):\n\n"
+                      + "Joystick: stick_base, stick_knob\n"
+                      + "Ogień: btn_fire\n"
+                      + "Skok: btn_skok, Kucanie: btn_kuc\n"
+                      + "Broń: btn_bronplus, btn_bronminus\n"
+                      + "TAB: btn_tab, ESC: btn_esc\n"
+                      + "Menu: btn_up, btn_down, btn_left, btn_right, btn_enter\n"
+                      + "Własny przycisk: btn_ + napis na przycisku, np. btn_f1, btn_e\n"
+                      + "Tło launchera: background\n\n"
+                      + "Obrazek jest skalowany do koła przycisku (najlepiej kwadrat "
+                      + "z przezroczystym tłem). Skórka działa od następnego uruchomienia gry.";
+                  new AlertDialog.Builder(this)
+                      .setTitle("Nazwy plików PNG")
+                      .setMessage(msg)
+                      .setPositiveButton("OK", null)
+                      .show();
+              }
+
+              private static String tail(File f, int max) {
+                  try {
+                      if (!f.exists()) return "(brak pliku)\n";
+                      RandomAccessFile r = new RandomAccessFile(f, "r");
+                      long len = r.length();
+                      long start = Math.max(0, len - max);
+                      r.seek(start);
+                      byte[] b = new byte[(int) (len - start)];
+                      r.readFully(b);
+                      r.close();
+                      return new String(b, "UTF-8");
+                  } catch (Exception e) {
+                      return "(błąd: " + e + ")\n";
+                  }
+              }
+
+              private static String logcat(int max) {
+                  try {
+                      Process p = Runtime.getRuntime().exec(
+                          new String[] { "logcat", "-d", "-t", "2000" });
+                      BufferedReader r = new BufferedReader(
+                          new InputStreamReader(p.getInputStream()));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line).append('\n');
+                          if (sb.length() > 400000) sb.delete(0, 100000);
+                      }
+                      if (sb.length() > max) sb.delete(0, sb.length() - max);
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return "(błąd logcat: " + e + ")\n";
+                  }
+              }
+
+              private void shareLogs() {
+                  btnLog.setEnabled(false);
+
+                  new Thread(() -> {
+                      File d = dataDir(this);
+                      StringBuilder sb = new StringBuilder();
+
+                      sb.append("== stdout.log ==\n").append(tail(new File(d, "stdout.log"), 40000));
+
+                      sb.append("\n== qconsole.log ==\n");
+                      File q = new File(d, "baseq3/qconsole.log");
+                      if (!q.exists()) q = new File(d, "qconsole.log");
+                      sb.append(tail(q, 60000));
+
+                      sb.append("\n== logcat ==\n").append(logcat(50000));
+
+                      final String text = sb.toString();
+
+                      runOnUiThread(() -> {
+                          btnLog.setEnabled(true);
+
+                          Intent s = new Intent(Intent.ACTION_SEND);
+                          s.setType("text/plain");
+                          s.putExtra(Intent.EXTRA_SUBJECT, "Quake3e log");
+                          s.putExtra(Intent.EXTRA_TEXT, text);
+
+                          startActivity(Intent.createChooser(s, "Wyślij logi"));
+                      });
+                  }).start();
+              }
+          }
+          EOF
+
+          # ========== TouchPad – free look na prawej stronie ==========
+          cat > $A/java/org/quake3e/android/TouchPad.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Rect;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.io.File;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class TouchPad extends View {
+              public interface Listener {
+                  void onEsc();
+
+                  void onEditTap(int index);
+              }
+
+              private static final float SENS = 2.4f;
+
+              private static final int[] KC = {
+                  KeyEvent.KEYCODE_W,
+                  KeyEvent.KEYCODE_A,
+                  KeyEvent.KEYCODE_S,
+                  KeyEvent.KEYCODE_D
+              };
+
+              private static class Btn {
+                  String label;
+                  int key;           // android keycode, 0 = lewy przycisk myszy (ogien)
+                  float fx, fy;      // pozycja jako ulamek ekranu
+                  float rdp;         // promien w dp
+                  float cx, cy, r;   // pozycja i promien w pikselach
+                  int pointer = -1;
+                  float lastX, lastY;
+
+                  Btn(String label, int key, float fx, float fy, float rdp) {
+                      this.label = label;
+                      this.key = key;
+                      this.fx = fx;
+                      this.fy = fy;
+                      this.rdp = rdp;
+                  }
+              }
+
+              private final float dp;
+              private final SharedPreferences prefs;
+              private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint basePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint editRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint skinPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              private final Rect dst = new Rect();
+              private final HashMap<String, Bitmap> skinCache = new HashMap<>();
+              private final File skinDir;
+
+              private final ArrayList<Btn> gameBtns = new ArrayList<>();
+              private final ArrayList<Btn> menuBtns = new ArrayList<>();
+              private boolean menuMode = true;
+              private boolean editMode = false;
+              private boolean editGame = true;
+              private Listener listener;
+              private final boolean[] ks = new boolean[4];
+
+              private int sw = 1, sh = 1;
+              private float joyFx, joyFy;
+              private float joyCx, joyCy, joyR;
+              private int movePtr = -1;
+              private float mx, my;
+
+              private int lookPtr = -1;
+              private float lookLastX, lookLastY;
+              private float accX, accY;
+
+              // edycja ukladu
+              private Btn dragBtn;
+              private boolean dragJoy;
+              private boolean moved;
+              private float dragOffX, dragOffY, downX, downY;
+
+              public TouchPad(Context ctx) {
+                  super(ctx);
+                  dp = ctx.getResources().getDisplayMetrics().density;
+                  prefs = ctx.getSharedPreferences("q3", Context.MODE_PRIVATE);
+                  File sd = ctx.getExternalFilesDir(null);
+                  if (sd == null) sd = ctx.getFilesDir();
+                  skinDir = new File(sd, "skin");
+
+                  ring.setStyle(Paint.Style.STROKE);
+                  ring.setStrokeWidth(2.5f * dp);
+                  ring.setColor(0x88FFFFFF);
+
+                  editRing.setStyle(Paint.Style.STROKE);
+                  editRing.setStrokeWidth(3f * dp);
+                  editRing.setColor(0xFFFFCC00);
+
+                  basePaint.setStyle(Paint.Style.STROKE);
+                  basePaint.setStrokeWidth(3f * dp);
+                  basePaint.setColor(0x66AAAAAA);
+
+                  text.setColor(0xFFFFFFFF);
+                  text.setTextAlign(Paint.Align.CENTER);
+                  text.setTextSize(12 * dp);
+                  text.setFakeBoldText(true);
+              }
+
+              public void setListener(Listener l) {
+                  listener = l;
+              }
+
+              private ArrayList<Btn> active() {
+                  return menuMode ? menuBtns : gameBtns;
+              }
+
+              private ArrayList<Btn> editList() {
+                  return editGame ? gameBtns : menuBtns;
+              }
+
+              // ---------------------------------------------------------------- tryby
+
+              // true = przyciski menu (strzalki, ENTER), dotyk poza nimi idzie do gry jak mysz
+              // false = sterowanie w grze (joystick, ogien, free look)
+              public void setMenuMode(boolean m) {
+                  if (m == menuMode) return;
+                  releaseAll();
+                  menuMode = m;
+                  invalidate();
+              }
+
+              public void setEditMode(boolean on) {
+                  if (on == editMode) return;
+                  releaseAll();
+                  editMode = on;
+                  dragBtn = null;
+                  dragJoy = false;
+                  invalidate();
+              }
+
+              public void setEditGame(boolean g) {
+                  editGame = g;
+                  dragBtn = null;
+                  dragJoy = false;
+                  invalidate();
+              }
+
+              public boolean isEditGame() {
+                  return editGame;
+              }
+
+              // ------------------------------------------------------- uklad przyciskow
+
+              private static String enc(String s) {
+                  return s.replace("%", "%25").replace(";", "%3B").replace("|", "%7C");
+              }
+
+              private static String dec(String s) {
+                  return s.replace("%7C", "|").replace("%3B", ";").replace("%25", "%");
+              }
+
+              private Btn mk(String label, int key, float cxPx, float cyPx, float rdp) {
+                  return new Btn(label, key, cxPx / sw, cyPx / sh, rdp);
+              }
+
+              private void buildDefaults(boolean game) {
+                  float d = dp;
+                  float w = sw;
+                  float h = sh;
+
+                  if (game) {
+                      gameBtns.clear();
+                      gameBtns.add(mk("OGIEŃ", 0, w - 110 * d, h - 130 * d, 58));
+                      gameBtns.add(mk("SKOK", KeyEvent.KEYCODE_SPACE, w - 210 * d, h - 95 * d, 40));
+                      gameBtns.add(mk("KUC", KeyEvent.KEYCODE_C, w - 210 * d, h - 190 * d, 36));
+                      gameBtns.add(mk("BROŃ+", KeyEvent.KEYCODE_RIGHT_BRACKET, 140 * d, h - 280 * d, 32));
+                      gameBtns.add(mk("BROŃ−", KeyEvent.KEYCODE_LEFT_BRACKET, 55 * d, h - 280 * d, 32));
+                      gameBtns.add(mk("TAB", KeyEvent.KEYCODE_TAB, 50 * d, 48 * d, 28));
+                      gameBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
+                  } else {
+                      menuBtns.clear();
+                      float pcx = 120 * d;
+                      float pcy = h - 100 * d;
+                      menuBtns.add(mk("↑", KeyEvent.KEYCODE_DPAD_UP, pcx, pcy - 56 * d, 26));
+                      menuBtns.add(mk("↓", KeyEvent.KEYCODE_DPAD_DOWN, pcx, pcy + 56 * d, 26));
+                      menuBtns.add(mk("←", KeyEvent.KEYCODE_DPAD_LEFT, pcx - 56 * d, pcy, 26));
+                      menuBtns.add(mk("→", KeyEvent.KEYCODE_DPAD_RIGHT, pcx + 56 * d, pcy, 26));
+                      menuBtns.add(mk("ENTER", KeyEvent.KEYCODE_ENTER, w - 100 * d, h - 100 * d, 44));
+                      menuBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
+                  }
+              }
+
+              private void loadLayout(boolean game) {
+                  ArrayList<Btn> list = game ? gameBtns : menuBtns;
+                  list.clear();
+
+                  if (game) {
+                      joyFx = 110 * dp / sw;
+                      joyFy = (sh - 130 * dp) / sh;
+                  }
+
+                  String s = prefs.getString(game ? "layout_game" : "layout_menu", null);
+                  boolean ok = false;
+
+                  if (s != null) {
+                      try {
+                          for (String e : s.split(";")) {
+                              if (e.isEmpty()) continue;
+                              String[] p = e.split("\\|");
+                              list.add(new Btn(dec(p[0]), Integer.parseInt(p[1]),
+                                  Float.parseFloat(p[2]), Float.parseFloat(p[3]),
+                                  Float.parseFloat(p[4])));
+                          }
+                          ok = true;
+                      } catch (Exception ex) {
+                          list.clear();
+                      }
+                  }
+
+                  if (!ok) buildDefaults(game);
+
+                  if (game) {
+                      String j = prefs.getString("joy", null);
+                      if (j != null) {
+                          try {
+                              String[] p = j.split("\\|");
+                              joyFx = Float.parseFloat(p[0]);
+                              joyFy = Float.parseFloat(p[1]);
+                          } catch (Exception ex) {
+                          }
+                      }
+                  }
+              }
+
+              private void saveLayout(boolean game) {
+                  ArrayList<Btn> list = game ? gameBtns : menuBtns;
+                  StringBuilder sb = new StringBuilder();
+                  for (Btn b : list) {
+                      if (sb.length() > 0) sb.append(';');
+                      sb.append(enc(b.label)).append('|').append(b.key).append('|')
+                          .append(b.fx).append('|').append(b.fy).append('|').append(b.rdp);
+                  }
+                  SharedPreferences.Editor ed = prefs.edit();
+                  ed.putString(game ? "layout_game" : "layout_menu", sb.toString());
+                  if (game) ed.putString("joy", joyFx + "|" + joyFy);
+                  ed.apply();
+              }
+
+              private void layoutPx() {
+                  for (Btn b : gameBtns) place(b);
+                  for (Btn b : menuBtns) place(b);
+                  joyR = 68 * dp;
+                  joyCx = joyFx * sw;
+                  joyCy = joyFy * sh;
+                  mx = joyCx;
+                  my = joyCy;
+              }
+
+              private void place(Btn b) {
+                  b.cx = b.fx * sw;
+                  b.cy = b.fy * sh;
+                  b.r = b.rdp * dp;
+              }
+
+              private static float clamp(float v, float lo, float hi) {
+                  return v < lo ? lo : (v > hi ? hi : v);
+              }
+
+              public void addButton(String label, int key) {
+                  Btn b = new Btn(label, key, 0.5f, 0.5f, 32);
+                  place(b);
+                  editList().add(b);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void resetLayout() {
+                  SharedPreferences.Editor ed = prefs.edit();
+                  ed.remove(editGame ? "layout_game" : "layout_menu");
+                  if (editGame) ed.remove("joy");
+                  ed.apply();
+                  loadLayout(editGame);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public String buttonLabel(int i) {
+                  ArrayList<Btn> l = editList();
+                  return (i >= 0 && i < l.size()) ? l.get(i).label : "";
+              }
+
+              public void resizeButton(int i, float deltaDp) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  Btn b = l.get(i);
+                  b.rdp = clamp(b.rdp + deltaDp, 18, 90);
+                  place(b);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void setButtonKey(int i, String label, int key) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.get(i).label = label;
+                  l.get(i).key = key;
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void removeButton(int i) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.remove(i);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  sw = Math.max(1, w);
+                  sh = Math.max(1, h);
+                  loadLayout(true);
+                  loadLayout(false);
+                  layoutPx();
+              }
+
+              // ----------------------------------------------------------- sterowanie
+
+              private void press(Btn b) {
+                  if (b.key == 0) {
+                      SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN, 0f, 0f, true);
+                  } else {
+                      SDLActivity.onNativeKeyDown(b.key);
+                  }
+              }
+
+              private void release(Btn b) {
+                  if (b.key == 0) {
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
+                  } else {
+                      SDLActivity.onNativeKeyUp(b.key);
+                      if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) {
+                          listener.onEsc();
+                      }
+                  }
+              }
+
+              private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
+                  boolean[] n = {w, a, s, d};
+                  for (int i = 0; i < 4; i++) {
+                      if (n[i] != ks[i]) {
+                          ks[i] = n[i];
+                          if (n[i]) SDLActivity.onNativeKeyDown(KC[i]);
+                          else SDLActivity.onNativeKeyUp(KC[i]);
+                      }
+                  }
+              }
+
+              private void updateMoveFromStick(float x, float y) {
+                  float dx = x - joyCx;
+                  float dy = y - joyCy;
+                  float dist = (float) Math.sqrt(dx * dx + dy * dy);
+
+                  if (dist > joyR) {
+                      dx = dx * joyR / dist;
+                      dy = dy * joyR / dist;
+                  }
+
+                  mx = joyCx + dx;
+                  my = joyCy + dy;
+
+                  float dead = 0.22f;
+                  float nx = dx / joyR;
+                  float ny = dy / joyR;
+
+                  setMoveKeys(ny < -dead, nx < -dead, ny > dead, nx > dead);
+              }
+
+              private void look(float dx, float dy) {
+                  accX += dx * SENS;
+                  accY += dy * SENS;
+                  int ix = (int) accX;
+                  int iy = (int) accY;
+                  if (ix != 0 || iy != 0) {
+                      accX -= ix;
+                      accY -= iy;
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, ix, iy, true);
+                  }
+              }
+
+              // zwraca true, jesli dotyk zostal "zuzyty" przez nasze sterowanie
+              private boolean down(int id, float x, float y) {
+                  for (Btn b : active()) {
+                      float dx = x - b.cx;
+                      float dy = y - b.cy;
+                      if (b.pointer < 0 && dx * dx + dy * dy <= b.r * b.r) {
+                          b.pointer = id;
+                          b.lastX = x;
+                          b.lastY = y;
+                          press(b);
+                          return true;
+                      }
+                  }
+
+                  if (menuMode) return false;
+
+                  float dx = x - joyCx;
+                  float dy = y - joyCy;
+                  if (dx * dx + dy * dy <= (joyR + 40 * dp) * (joyR + 40 * dp)) {
+                      movePtr = id;
+                      updateMoveFromStick(x, y);
+                      return true;
+                  }
+
+                  // free look - prawa strona ekranu
+                  if (x > sw * 0.42f) {
+                      lookPtr = id;
+                      lookLastX = x;
+                      lookLastY = y;
+                  }
+                  return true;
+              }
+
+              private void move(int id, float x, float y) {
+                  for (Btn b : active()) {
+                      if (b.pointer == id) {
+                          // trzymasz OGIEN i ten sam palec przesuwa kamere
+                          if (b.key == 0) {
+                              look(x - b.lastX, y - b.lastY);
+                              b.lastX = x;
+                              b.lastY = y;
+                          }
+                          return;
+                      }
+                  }
+
+                  if (menuMode) return;
+
+                  if (id == movePtr) {
+                      updateMoveFromStick(x, y);
+                      return;
+                  }
+
+                  if (id == lookPtr) {
+                      look(x - lookLastX, y - lookLastY);
+                      lookLastX = x;
+                      lookLastY = y;
+                  }
+              }
+
+              private void up(int id) {
+                  for (Btn b : active()) {
+                      if (b.pointer == id) {
+                          b.pointer = -1;
+                          release(b);
+                      }
+                  }
+
+                  if (id == movePtr) {
+                      movePtr = -1;
+                      mx = joyCx;
+                      my = joyCy;
+                      setMoveKeys(false, false, false, false);
+                  }
+
+                  if (id == lookPtr) {
+                      lookPtr = -1;
+                  }
+              }
+
+              public void releaseAll() {
+                  List<ArrayList<Btn>> all = new ArrayList<>();
+                  all.add(gameBtns);
+                  all.add(menuBtns);
+                  for (ArrayList<Btn> arr : all) {
+                      for (Btn b : arr) {
+                          if (b.pointer >= 0) {
+                              b.pointer = -1;
+                              release(b);
+                          }
+                      }
+                  }
+                  movePtr = -1;
+                  lookPtr = -1;
+                  mx = joyCx;
+                  my = joyCy;
+                  setMoveKeys(false, false, false, false);
+                  invalidate();
+              }
+
+              // ---------------------------------------------------------------- edycja
+
+              private boolean editTouch(MotionEvent e) {
+                  float x = e.getX();
+                  float y = e.getY();
+
+                  switch (e.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN: {
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+
+                          ArrayList<Btn> list = editList();
+                          for (int i = list.size() - 1; i >= 0; i--) {
+                              Btn b = list.get(i);
+                              float dx = x - b.cx;
+                              float dy = y - b.cy;
+                              float rr = b.r + 6 * dp;
+                              if (dx * dx + dy * dy <= rr * rr) {
+                                  dragBtn = b;
+                                  dragOffX = x - b.cx;
+                                  dragOffY = y - b.cy;
+                                  break;
+                              }
+                          }
+
+                          if (dragBtn == null && editGame) {
+                              float dx = x - joyCx;
+                              float dy = y - joyCy;
+                              if (dx * dx + dy * dy <= joyR * joyR) {
+                                  dragJoy = true;
+                                  dragOffX = x - joyCx;
+                                  dragOffY = y - joyCy;
+                              }
+                          }
+
+                          downX = x;
+                          downY = y;
+                          break;
+                      }
+                      case MotionEvent.ACTION_MOVE: {
+                          if (dragBtn != null || dragJoy) {
+                              float mdx = x - downX;
+                              float mdy = y - downY;
+                              if (!moved && mdx * mdx + mdy * mdy > (10 * dp) * (10 * dp)) {
+                                  moved = true;
+                              }
+                              if (moved) {
+                                  float nx = clamp(x - dragOffX, 0, sw);
+                                  float ny = clamp(y - dragOffY, 0, sh);
+                                  if (dragBtn != null) {
+                                      dragBtn.cx = nx;
+                                      dragBtn.cy = ny;
+                                      dragBtn.fx = nx / sw;
+                                      dragBtn.fy = ny / sh;
+                                  } else {
+                                      joyCx = nx;
+                                      joyCy = ny;
+                                      joyFx = nx / sw;
+                                      joyFy = ny / sh;
+                                      mx = joyCx;
+                                      my = joyCy;
+                                  }
+                              }
+                          }
+                          break;
+                      }
+                      case MotionEvent.ACTION_UP: {
+                          if (dragBtn != null || dragJoy) {
+                              if (moved) {
+                                  saveLayout(editGame);
+                              } else if (dragBtn != null && listener != null) {
+                                  listener.onEditTap(editList().indexOf(dragBtn));
+                              }
+                          }
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+                          break;
+                      }
+                      case MotionEvent.ACTION_CANCEL: {
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+                          break;
+                      }
+                      default:
+                          break;
+                  }
+
+                  invalidate();
+                  return true;
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent e) {
+                  if (editMode) return editTouch(e);
+
+                  int idx = e.getActionIndex();
+                  switch (e.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN: {
+                          boolean used = down(e.getPointerId(idx), e.getX(idx), e.getY(idx));
+                          // w menu dotyk poza przyciskami ma trafic do gry (jak mysz)
+                          if (menuMode && !used) return false;
+                          break;
+                      }
+                      case MotionEvent.ACTION_POINTER_DOWN:
+                          down(e.getPointerId(idx), e.getX(idx), e.getY(idx));
+                          break;
+                      case MotionEvent.ACTION_MOVE:
+                          for (int i = 0; i < e.getPointerCount(); i++) {
+                              move(e.getPointerId(i), e.getX(i), e.getY(i));
+                          }
+                          break;
+                      case MotionEvent.ACTION_UP:
+                      case MotionEvent.ACTION_POINTER_UP:
+                          up(e.getPointerId(idx));
+                          break;
+                      case MotionEvent.ACTION_CANCEL:
+                          releaseAll();
+                          break;
+                      default:
+                          break;
+                  }
+                  invalidate();
+                  return true;
+              }
+
+              // ---------------------------------------------------------------- skorka
+
+              private static String fold(String s) {
+                  String r = s.toLowerCase(Locale.ROOT)
+                      .replace("ą", "a").replace("ć", "c").replace("ę", "e").replace("ł", "l")
+                      .replace("ń", "n").replace("ó", "o").replace("ś", "s").replace("ź", "z")
+                      .replace("ż", "z")
+                      .replace("+", "plus").replace("−", "minus").replace("-", "minus")
+                      .replace("↑", "up").replace("↓", "down").replace("←", "left").replace("→", "right");
+                  r = r.replaceAll("[^a-z0-9]+", "_");
+                  return r.isEmpty() ? "x" : r;
+              }
+
+              // nazwa pliku PNG dla przycisku: btn_fire, btn_skok, btn_f1, ...
+              private static String skinName(Btn b) {
+                  if (b.key == 0) return "btn_fire";
+                  return "btn_" + fold(b.label);
+              }
+
+              private static int sampleFor(int w, int h) {
+                  int m = Math.max(w, h);
+                  int s = 1;
+                  while (m / s > 512) s *= 2;
+                  return s;
+              }
+
+              private Bitmap skinBmp(String name) {
+                  if (skinCache.containsKey(name)) return skinCache.get(name);
+
+                  Bitmap bm = null;
+                  try {
+                      File f = new File(skinDir, name + ".png");
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+
+                      if (f.exists()) {
+                          o.inJustDecodeBounds = true;
+                          BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                          o.inJustDecodeBounds = false;
+                          o.inSampleSize = sampleFor(o.outWidth, o.outHeight);
+                          bm = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                      } else {
+                          String asset = "skin/" + name + ".png";
+                          InputStream in1 = getContext().getAssets().open(asset);
+                          o.inJustDecodeBounds = true;
+                          BitmapFactory.decodeStream(in1, null, o);
+                          in1.close();
+                          o.inJustDecodeBounds = false;
+                          o.inSampleSize = sampleFor(o.outWidth, o.outHeight);
+                          InputStream in2 = getContext().getAssets().open(asset);
+                          bm = BitmapFactory.decodeStream(in2, null, o);
+                          in2.close();
+                      }
+                  } catch (Exception e) {
+                      bm = null;
+                  }
+
+                  skinCache.put(name, bm);
+                  return bm;
+              }
+
+              // ---------------------------------------------------------------- rysowanie
+
+              private void drawBtn(Canvas c, Btn b, boolean pressed, boolean edit) {
+                  Bitmap bm = skinBmp(skinName(b));
+
+                  if (bm != null) {
+                      skinPaint.setAlpha(pressed ? 255 : 175);
+                      dst.set((int) (b.cx - b.r), (int) (b.cy - b.r),
+                          (int) (b.cx + b.r), (int) (b.cy + b.r));
+                      c.drawBitmap(bm, null, dst, skinPaint);
+                  } else {
+                      if (edit) {
+                          fill.setColor(b == dragBtn ? 0xAAFFFF00 : 0x55FFFFFF);
+                      } else if (b.key == 0) {
+                          fill.setColor(pressed ? 0xCCFF2222 : 0x88CC3333);
+                      } else {
+                          fill.setColor(pressed ? 0x99FF4444 : 0x55FFFFFF);
+                      }
+                      c.drawCircle(b.cx, b.cy, b.r, fill);
+                      if (!edit) c.drawCircle(b.cx, b.cy, b.r, ring);
+                      c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+                  }
+
+                  if (edit) c.drawCircle(b.cx, b.cy, b.r, editRing);
+              }
+
+              private void drawStick(Canvas c, boolean edit) {
+                  Bitmap base = skinBmp("stick_base");
+                  Bitmap knob = skinBmp("stick_knob");
+                  float kr = 28 * dp;
+                  float kx = edit ? joyCx : mx;
+                  float ky = edit ? joyCy : my;
+                  boolean active = movePtr >= 0 && !edit;
+
+                  if (base != null) {
+                      skinPaint.setAlpha(175);
+                      dst.set((int) (joyCx - joyR), (int) (joyCy - joyR),
+                          (int) (joyCx + joyR), (int) (joyCy + joyR));
+                      c.drawBitmap(base, null, dst, skinPaint);
+                      if (edit) c.drawCircle(joyCx, joyCy, joyR, editRing);
+                  } else {
+                      c.drawCircle(joyCx, joyCy, joyR, edit ? editRing : basePaint);
+                      if (!edit) c.drawCircle(joyCx, joyCy, joyR * 0.35f, ring);
+                  }
+
+                  if (knob != null) {
+                      skinPaint.setAlpha(active ? 255 : 175);
+                      dst.set((int) (kx - kr), (int) (ky - kr), (int) (kx + kr), (int) (ky + kr));
+                      c.drawBitmap(knob, null, dst, skinPaint);
+                  } else {
+                      fill.setColor(active ? 0xAAFFFFFF : 0x66FFFFFF);
+                      c.drawCircle(kx, ky, kr, fill);
+                      if (edit && base == null) {
+                          c.drawText("STICK", joyCx, joyCy + text.getTextSize() / 3, text);
+                      }
+                  }
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  fill.setStyle(Paint.Style.FILL);
+
+                  if (editMode) {
+                      if (editGame) drawStick(c, true);
+                      for (Btn b : editList()) drawBtn(c, b, false, true);
+                      c.drawText("Przeciągnij = przenieś   Dotknij = opcje   ["
+                          + (editGame ? "układ GRA" : "układ MENU") + "]",
+                          sw / 2f, 100 * dp, text);
+                      return;
+                  }
+
+                  if (!menuMode) drawStick(c, false);
+
+                  for (Btn b : active()) {
+                      drawBtn(c, b, b.pointer >= 0, false);
+                  }
+              }
+          }
+          EOF
+
+          # ========== Q3Activity ==========
+          cat > $A/java/org/quake3e/android/Q3Activity.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.app.AlertDialog;
+          import android.content.SharedPreferences;
+          import android.content.pm.ActivityInfo;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.FileWriter;
+          import java.util.ArrayList;
+
+          public class Q3Activity extends SDLActivity implements TouchPad.Listener {
+
+              // zwieksz, gdy zmieniasz domyslne bindy w touch.cfg (nadpisze plik raz)
+              private static final int TOUCH_CFG_VERSION = 3;
+
+              private static final int S_MENU = 0;
+              private static final int S_GAME = 1;
+              private static final int S_EDIT = 2;
+
+              private interface KeyPicked {
+                  void picked(String label, int code);
+              }
+
+              private static FileOutputStream stdioOut;
+              private TouchPad pad;
+              private Button toggle, kbBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+              private String modName = "";
+              private int state = S_MENU;
+
+              private final ArrayList<String> keyLabels = new ArrayList<>();
+              private final ArrayList<Integer> keyCodes = new ArrayList<>();
+
+              private File dataDir() {
+                  File d = getExternalFilesDir(null);
+                  return d != null ? d : getFilesDir();
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+
+                  if (getIntent() != null) {
+                      modName = getIntent().getStringExtra("mod");
+                      if (modName == null) modName = "";
+                  }
+
+                  try {
+                      File d = dataDir();
+                      new File(d, "baseq3").mkdirs();
+
+                      if (stdioOut == null) {
+                          stdioOut = new FileOutputStream(new File(d, "stdout.log"), false);
+                          Os.dup2(stdioOut.getFD(), 1);
+                          Os.dup2(stdioOut.getFD(), 2);
+                      }
+                  } catch (Exception e) {
+                  }
+
+                  buildKeys();
+                  addOverlay();
+                  applyState(S_MENU);
+              }
+
+              @Override
+              public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+              }
+
+              @Override
+              protected String[] getArguments() {
+                  String p = dataDir().getAbsolutePath();
+
+                  // touch.cfg: zapisujemy tylko przy pierwszym uruchomieniu albo po zmianie
+                  // wersji, zeby edycje z launchera nie byly nadpisywane przy kazdym starcie
+                  try {
+                      File cfg = new File(p, "baseq3/touch.cfg");
+                      SharedPreferences sp = getSharedPreferences("q3", MODE_PRIVATE);
+                      if (!cfg.exists() || sp.getInt("touch_cfg_ver", 0) < TOUCH_CFG_VERSION) {
+                          FileWriter w = new FileWriter(cfg, false);
+                          w.write("bind w +forward\n");
+                          w.write("bind s +back\n");
+                          w.write("bind a +moveleft\n");
+                          w.write("bind d +moveright\n");
+                          w.write("bind SPACE +moveup\n");
+                          w.write("bind c +movedown\n");
+                          w.write("bind TAB +scores\n");
+                          w.write("bind [ weapprev\n");
+                          w.write("bind ] weapnext\n");
+                          w.write("bind mouse1 +attack\n");
+                          w.write("bind UPARROW invprev\n");
+                          w.write("bind DOWNARROW invnext\n");
+                          w.write("bind ENTER invuse\n");
+                          w.write("bind ESCAPE togglemenu\n");
+                          w.close();
+                          sp.edit().putInt("touch_cfg_ver", TOUCH_CFG_VERSION).apply();
+                      }
+                  } catch (Exception e) {
+                  }
+
+                  ArrayList<String> args = new ArrayList<>();
+                  args.add("+set"); args.add("fs_basepath"); args.add(p);
+                  args.add("+set"); args.add("fs_homepath"); args.add(p);
+                  args.add("+set"); args.add("logfile"); args.add("2");
+                  args.add("+set"); args.add("developer"); args.add("1");
+                  args.add("+set"); args.add("vm_game"); args.add("1");
+                  args.add("+set"); args.add("vm_cgame"); args.add("1");
+                  args.add("+set"); args.add("vm_ui"); args.add("1");
+                  args.add("+set"); args.add("com_maxfps"); args.add("60");
+                  args.add("+exec"); args.add("touch.cfg");
+                  args.add("+exec"); args.add("autoexec.cfg");
+
+                  if (modName != null && !modName.isEmpty()) {
+                      args.add("+set"); args.add("fs_game"); args.add(modName);
+                  }
+
+                  return args.toArray(new String[0]);
+              }
+
+              // ------------------------------------------------------------- lista klawiszy
+
+              private void addKey(String label, int code) {
+                  keyLabels.add(label);
+                  keyCodes.add(code);
+              }
+
+              private void buildKeys() {
+                  addKey("OGIEŃ (lewy przycisk myszy)", 0);
+                  addKey("SPACJA", KeyEvent.KEYCODE_SPACE);
+                  addKey("ENTER", KeyEvent.KEYCODE_ENTER);
+                  addKey("TAB", KeyEvent.KEYCODE_TAB);
+                  addKey("ESC", KeyEvent.KEYCODE_ESCAPE);
+                  addKey("SHIFT", KeyEvent.KEYCODE_SHIFT_LEFT);
+                  addKey("CTRL", KeyEvent.KEYCODE_CTRL_LEFT);
+                  addKey("ALT", KeyEvent.KEYCODE_ALT_LEFT);
+                  addKey("BACKSPACE", KeyEvent.KEYCODE_DEL);
+                  addKey("~ (konsola)", KeyEvent.KEYCODE_GRAVE);
+                  for (int i = 0; i < 26; i++) {
+                      addKey(String.valueOf((char) ('A' + i)), KeyEvent.KEYCODE_A + i);
+                  }
+                  for (int i = 0; i <= 9; i++) {
+                      addKey(String.valueOf(i), KeyEvent.KEYCODE_0 + i);
+                  }
+                  for (int i = 1; i <= 12; i++) {
+                      addKey("F" + i, KeyEvent.KEYCODE_F1 + i - 1);
+                  }
+                  addKey("↑", KeyEvent.KEYCODE_DPAD_UP);
+                  addKey("↓", KeyEvent.KEYCODE_DPAD_DOWN);
+                  addKey("←", KeyEvent.KEYCODE_DPAD_LEFT);
+                  addKey("→", KeyEvent.KEYCODE_DPAD_RIGHT);
+                  addKey("[", KeyEvent.KEYCODE_LEFT_BRACKET);
+                  addKey("]", KeyEvent.KEYCODE_RIGHT_BRACKET);
+                  addKey("-", KeyEvent.KEYCODE_MINUS);
+                  addKey("=", KeyEvent.KEYCODE_EQUALS);
+                  addKey(",", KeyEvent.KEYCODE_COMMA);
+                  addKey(".", KeyEvent.KEYCODE_PERIOD);
+                  addKey("/", KeyEvent.KEYCODE_SLASH);
+                  addKey(";", KeyEvent.KEYCODE_SEMICOLON);
+                  addKey("'", KeyEvent.KEYCODE_APOSTROPHE);
+                  addKey("\\", KeyEvent.KEYCODE_BACKSLASH);
+                  addKey("PGUP", KeyEvent.KEYCODE_PAGE_UP);
+                  addKey("PGDN", KeyEvent.KEYCODE_PAGE_DOWN);
+                  addKey("HOME", KeyEvent.KEYCODE_MOVE_HOME);
+                  addKey("END", KeyEvent.KEYCODE_MOVE_END);
+                  addKey("INSERT", KeyEvent.KEYCODE_INSERT);
+                  addKey("DELETE", KeyEvent.KEYCODE_FORWARD_DEL);
+              }
+
+              private static String shortLabel(String l) {
+                  int i = l.indexOf(' ');
+                  return i > 0 ? l.substring(0, i) : l;
+              }
+
+              private void showKeyDialog(final KeyPicked cb) {
+                  new AlertDialog.Builder(this)
+                      .setTitle("Wybierz klawisz")
+                      .setItems(keyLabels.toArray(new String[0]), (dlg, which) ->
+                          cb.picked(shortLabel(keyLabels.get(which)), keyCodes.get(which)))
+                      .show();
+              }
+
+              // ---------------------------------------------------------------- interfejs
+
+              private Button makeBarButton(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAlpha(0.8f);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private void addOverlay() {
+                  FrameLayout overlay = new FrameLayout(this);
+
+                  pad = new TouchPad(this);
+                  pad.setListener(this);
+
+                  overlay.addView(pad, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  toggle = makeBarButton("GRA", v ->
+                      applyState(state == S_GAME ? S_MENU : S_GAME));
+
+                  // pokazuje klawiature ekranowa (tekst trafia do konsoli, czatu, pol w menu)
+                  kbBtn = makeBarButton("KLAWIATURA", v ->
+                      SDLActivity.showTextInput(0, 0, 100, 100));
+
+                  editBtn = makeBarButton("UKŁAD", v -> {
+                      pad.setEditGame(true);
+                      switchBtn.setText("UKŁAD: GRA");
+                      applyState(S_EDIT);
+                  });
+
+                  addBtn = makeBarButton("+ DODAJ", v ->
+                      showKeyDialog((label, code) -> pad.addButton(label, code)));
+
+                  switchBtn = makeBarButton("UKŁAD: GRA", v -> {
+                      pad.setEditGame(!pad.isEditGame());
+                      switchBtn.setText(pad.isEditGame() ? "UKŁAD: GRA" : "UKŁAD: MENU");
+                  });
+
+                  resetBtn = makeBarButton("RESET", v -> pad.resetLayout());
+
+                  doneBtn = makeBarButton("GOTOWE", v -> applyState(S_MENU));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.addView(toggle);
+                  bar.addView(kbBtn);
+                  bar.addView(editBtn);
+                  bar.addView(addBtn);
+                  bar.addView(switchBtn);
+                  bar.addView(resetBtn);
+                  bar.addView(doneBtn);
+
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                  overlay.addView(bar, lp);
+
+                  addContentView(overlay, new ViewGroup.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              private void setVisible(View v, boolean show) {
+                  v.setVisibility(show ? View.VISIBLE : View.GONE);
+              }
+
+              private void applyState(int s) {
+                  state = s;
+
+                  pad.setEditMode(s == S_EDIT);
+                  pad.setMenuMode(s != S_GAME);
+
+                  toggle.setText(s == S_GAME ? "MENU" : "GRA");
+
+                  setVisible(toggle, s != S_EDIT);
+                  setVisible(kbBtn, s == S_MENU);
+                  setVisible(editBtn, s == S_MENU);
+                  setVisible(addBtn, s == S_EDIT);
+                  setVisible(switchBtn, s == S_EDIT);
+                  setVisible(resetBtn, s == S_EDIT);
+                  setVisible(doneBtn, s == S_EDIT);
+
+                  if (s != S_MENU) {
+                      // ukryj klawiature ekranowa (COMMAND_TEXTEDIT_HIDE = 3)
+                      SDLActivity.sendMessage(3, 1);
+                  }
+              }
+
+              @Override
+              public void onEsc() {
+                  runOnUiThread(() -> {
+                      if (state == S_GAME) applyState(S_MENU);
+                  });
+              }
+
+              @Override
+              public void onEditTap(final int index) {
+                  runOnUiThread(() -> {
+                      String[] items = { "Większy", "Mniejszy", "Zmień klawisz", "Usuń" };
+                      new AlertDialog.Builder(this)
+                          .setTitle("Przycisk: " + pad.buttonLabel(index))
+                          .setItems(items, (dlg, which) -> {
+                              if (which == 0) {
+                                  pad.resizeButton(index, 6);
+                              } else if (which == 1) {
+                                  pad.resizeButton(index, -6);
+                              } else if (which == 2) {
+                                  showKeyDialog((label, code) -> pad.setButtonKey(index, label, code));
+                              } else {
+                                  pad.removeButton(index);
+                              }
+                          })
+                          .show();
+                  });
+              }
+          }
+          EOF
+
+
+      - name: Icon and skin
+        run: |
+          sudo apt-get install -y -qq python3-pil
+          A=apk/app/src/main
+
+          # obrazki wbudowane w workflow: ikona i tlo launchera
+          mkdir -p qt_assets
+          base64 -d > qt_assets/icon_src.png <<'B64'
+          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
+          B64
+          base64 -d > qt_assets/bg_src.jpg <<'B64'
+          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
+          2Q==
+          B64
+
+          # ikona: wgraj plik icon.png do glownego folderu repo (kwadrat, min 512x512)
+          python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw
+
+          res = 'apk/app/src/main/res'
+          sizes = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          resample = getattr(Image, 'Resampling', Image).LANCZOS
+
+          src = None
+          for f in os.listdir('.'):
+              if f.lower() in ('icon.png', 'ikona.png'):
+                  src = f
+                  break
+
+          if os.path.exists('qt_assets/icon_src.png'):
+              # wbudowana ikona: dopelnij czarnym tlem do kwadratu (nic nie ucinamy)
+              im0 = Image.open('qt_assets/icon_src.png').convert('RGBA')
+              w, h = im0.size
+              s = max(w, h)
+              im = Image.new('RGBA', (s, s), (0, 0, 0, 255))
+              im.paste(im0, ((s - w) // 2, (s - h) // 2))
+              im = im.resize((512, 512), resample)
+              print('using embedded icon')
+          elif src:
+              im = Image.open(src).convert('RGBA')
+              w, h = im.size
+              s = min(w, h)
+              left = (w - s) // 2
+              top = (h - s) // 2
+              im = im.crop((left, top, left + s, top + s))
+              print('using', src)
+          else:
+              S = 512
+              orange = (217, 100, 26, 255)
+              dark = (27, 21, 17, 255)
+              im = Image.new('RGBA', (S, S), dark)
+              d = ImageDraw.Draw(im)
+              d.rounded_rectangle((16, 16, S - 16, S - 16), radius=90, outline=orange, width=14)
+              d.ellipse((120, 110, 392, 382), outline=orange, width=44)
+              d.line((290, 300, 400, 420), fill=orange, width=44)
+              print('using generated icon')
+
+          for k, px in sizes.items():
+              os.makedirs('%s/mipmap-%s' % (res, k), exist_ok=True)
+              im.resize((px, px), resample).save('%s/mipmap-%s/ic_launcher.png' % (res, k))
+          print('icons written')
+          PY
+
+          # skorka: pliki PNG z folderu skin/ w repo trafiaja do APK
+          if [ -d skin ]; then
+            mkdir -p $A/assets/skin
+            for f in skin/*; do
+              if [ -f "$f" ]; then
+                cp "$f" "$A/assets/skin/$(basename "$f" | tr 'A-Z' 'a-z')"
+              fi
+            done
+            ls $A/assets/skin
+          fi
+
+          # tlo launchera (wbudowane): JPG -> assets/skin/background.png
+          mkdir -p $A/assets/skin
+          python3 - <<'PY'
+          from PIL import Image
+          Image.open('qt_assets/bg_src.jpg').convert('RGB').save('apk/app/src/main/assets/skin/background.png')
+          print('background.png written')
+          PY
+
+      - name: Gradle build
+        run: |
+          cd apk
+          gradle wrapper --gradle-version 8.7 --no-daemon
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee ../gradle.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quake3e-apk
+          path: |
+            build.log
+            gradle.log
+            libmain.so
+            apk/app/build/outputs/apk/debug/app-debug.apk
