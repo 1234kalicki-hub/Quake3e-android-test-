@@ -84,6 +84,22 @@ jobs:
           t = t.replace('#define DELAY_WRITECONFIG', '//#define DELAY_WRITECONFIG')
           open(q, 'w').write(t)
           print("config write patched")
+
+          # Fog crash workaround (VK_ERROR_DEVICE_LOST on fogged maps)
+          # FOG_MODE 1 = disable fog-collapse path (fog stays visible)
+          # FOG_MODE 2 = disable fog completely
+          FOG_MODE = 1
+          f = 'code/renderervk/tr_shader.c'
+          u = open(f).read()
+          a3 = "if ( vk.maxBoundDescriptorSets >= 6 && !(shader.contentFlags & CONTENTS_FOG)"
+          assert u.count(a3) == 1, 'a3 %d' % u.count(a3)
+          u = u.replace(a3, "if ( 0 && vk.maxBoundDescriptorSets >= 6 && !(shader.contentFlags & CONTENTS_FOG)")
+          if FOG_MODE == 2:
+              a4 = "\t\tshader.fogPass = FP_LE;\n\t}\n"
+              assert u.count(a4) == 1, 'a4 %d' % u.count(a4)
+              u = u.replace(a4, a4 + "\tshader.fogPass = FP_NONE;\n")
+          open(f, 'w').write(u)
+          print("fog patched, mode", FOG_MODE)
           PY
 
           # make będzie krzyczał na undefined symbol: main – to normalne przy -Dmain=SDL_main
