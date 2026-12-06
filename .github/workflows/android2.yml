@@ -88,7 +88,7 @@ jobs:
           # Fog crash workaround (VK_ERROR_DEVICE_LOST on fogged maps)
           # FOG_MODE 1 = disable fog-collapse path (fog stays visible)
           # FOG_MODE 2 = disable fog completely
-          FOG_MODE = 1
+          FOG_MODE = 2
           f = 'code/renderervk/tr_shader.c'
           u = open(f).read()
           a3 = "if ( vk.maxBoundDescriptorSets >= 6 && !(shader.contentFlags & CONTENTS_FOG)"
