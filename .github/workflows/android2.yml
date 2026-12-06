@@ -167,8 +167,8 @@ jobs:
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 14
-                  versionName '2.3-serwery-ustawienia'
+                  versionCode 15
+                  versionName '2.4-jezyk-fov-export'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -229,12 +229,50 @@ jobs:
                             <activity
                                 android:name="org.quake3e.android.CfgActivity"
                                 android:exported="false"
-                                android:label="Edytuj cfg"
+                                android:label="Quake3e cfg"
                                 android:windowSoftInputMode="adjustResize"
                                 android:theme="@android:style/Theme.Material.NoActionBar"/>
 
               </application>
           </manifest>
+          EOF
+
+          cat > $A/java/org/quake3e/android/L.java <<'EOF'
+          package org.quake3e.android;
+
+          import android.content.Context;
+
+          // Prosty wybor jezyka launchera / Simple launcher language switch (pl / en)
+          public final class L {
+              private static boolean english = false;
+
+              private L() {
+              }
+
+              public static void init(Context c) {
+                  english = "en".equals(c.getSharedPreferences("q3", Context.MODE_PRIVATE)
+                      .getString("lang", "pl"));
+              }
+
+              // czy uzytkownik juz wybral jezyk (pierwsze uruchomienie = false)
+              public static boolean chosen(Context c) {
+                  return c.getSharedPreferences("q3", Context.MODE_PRIVATE).contains("lang");
+              }
+
+              public static void set(Context c, boolean en) {
+                  c.getSharedPreferences("q3", Context.MODE_PRIVATE)
+                      .edit().putString("lang", en ? "en" : "pl").apply();
+                  english = en;
+              }
+
+              public static boolean en() {
+                  return english;
+              }
+
+              public static String t(String pl, String en) {
+                  return english ? en : pl;
+              }
+          }
           EOF
 
           cat > $A/java/org/quake3e/android/CfgActivity.java <<'EOF'
@@ -265,6 +303,7 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  L.init(this);
 
                   String path = getIntent().getStringExtra("path");
                   if (path == null) {
@@ -289,11 +328,11 @@ jobs:
                   title.setTextSize(15);
 
                   Button save = new Button(this);
-                  save.setText("ZAPISZ");
+                  save.setText(L.t("ZAPISZ", "SAVE"));
                   save.setOnClickListener(v -> save());
 
                   Button cancel = new Button(this);
-                  cancel.setText("ANULUJ");
+                  cancel.setText(L.t("ANULUJ", "CANCEL"));
                   cancel.setOnClickListener(v -> finish());
 
                   bar.addView(title, new LinearLayout.LayoutParams(0,
@@ -302,7 +341,7 @@ jobs:
                   bar.addView(cancel);
 
                   TextView hint = new TextView(this);
-                  hint.setText("Edytuj, gdy gra jest zamknięta. Zmiany działają od następnego uruchomienia.");
+                  hint.setText(L.t("Edytuj, gdy gra jest zamknięta. Zmiany działają od następnego uruchomienia.", "Edit while the game is closed. Changes apply from the next launch."));
                   hint.setTextSize(12);
 
                   edit = new EditText(this);
@@ -342,10 +381,10 @@ jobs:
                       try (OutputStream out = new FileOutputStream(file, false)) {
                           out.write(edit.getText().toString().getBytes("UTF-8"));
                       }
-                      Toast.makeText(this, "Zapisano", Toast.LENGTH_SHORT).show();
+                      Toast.makeText(this, L.t("Zapisano", "Saved"), Toast.LENGTH_SHORT).show();
                       finish();
                   } catch (Exception e) {
-                      Toast.makeText(this, "Błąd zapisu: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                      Toast.makeText(this, L.t("Błąd zapisu: ", "Save error: ") + e.getMessage(), Toast.LENGTH_LONG).show();
                   }
               }
           }
@@ -404,9 +443,14 @@ jobs:
               private static final int REQ_PICK_PK3 = 1;
               private static final int REQ_PICK_MOD = 2;
               private static final int REQ_PICK_SKIN = 3;
-              private static final String NO_MOD = "baseq3 (bez moda)";
+              private static final int REQ_EXPORT_CFG = 4;
+              private static String noMod() {
+                  return L.t("baseq3 (bez moda)", "baseq3 (no mod)");
+              }
 
-              private static final String[] THEME_NAMES = { "Quake", "Ciemny", "Jasny" };
+              private String themeName() {
+                  return theme == 0 ? "Quake" : (theme == 1 ? L.t("Ciemny", "Dark") : L.t("Jasny", "Light"));
+              }
               private static final int[] T_BG = { 0xFF0A0605, 0xFF121212, 0xFFF2F2F2 };
               private static final int[] T_PANEL = { 0xFF241915, 0xFF1E1E1E, 0xFFFFFFFF };
               private static final int[] T_TEXT = { 0xFFE9D8B8, 0xFFEEEEEE, 0xFF202020 };
@@ -416,7 +460,7 @@ jobs:
               private static final int[] T_BTN_TEXT = { 0xFFF3DFB9, 0xFFEEEEEE, 0xFF202020 };
 
               private TextView status;
-              private Button btnPlay, btnServers, btnSettings, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog;
+              private Button btnPlay, btnServers, btnSettings, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog, btnExport, btnLang;
               private TextView titleView;
               private final List<Button> allButtons = new ArrayList<>();
               private TextView modLabel;
@@ -459,6 +503,7 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                  L.init(this);
 
                   selectedMod = getSharedPreferences("q3", MODE_PRIVATE).getString("mod", "");
                   theme = getSharedPreferences("q3", MODE_PRIVATE).getInt("theme", 0) % 3;
@@ -478,19 +523,21 @@ jobs:
                   titleView.setTypeface(Typeface.DEFAULT_BOLD);
                   titleView.setLetterSpacing(0.08f);
 
-                  btnPlay = makeButton("GRAJ", v -> launchGame(null));
-                  btnServers = makeButton("Serwery (Connect)", v -> serversDialog());
-                  btnSettings = makeButton("Ustawienia gry (nick, FPS, czułość)", v -> settingsDialog());
-                  btnCopy = makeButton("Kopiuj pliki gry (.pk3)", v -> pickPk3());
-                  btnMod = makeButton("Dodaj moda (folder)", v -> pickModFolder());
-                  btnCfg = makeButton("Edytuj cfg", v -> editCfg());
-                  btnSkin = makeButton("Skórka sterowania (PNG)", v -> skinMenu());
-                  btnTheme = makeButton("Motyw", v -> {
+                  btnPlay = makeButton(L.t("GRAJ", "PLAY"), v -> launchGame(null));
+                  btnServers = makeButton(L.t("Serwery (Connect)", "Servers (Connect)"), v -> serversDialog());
+                  btnSettings = makeButton(L.t("Ustawienia gry (nick, FPS, czułość, FOV)", "Game settings (name, FPS, sensitivity, FOV)"), v -> settingsDialog());
+                  btnCopy = makeButton(L.t("Kopiuj pliki gry (.pk3)", "Copy game files (.pk3)"), v -> pickPk3());
+                  btnMod = makeButton(L.t("Dodaj moda (folder)", "Add mod (folder)"), v -> pickModFolder());
+                  btnCfg = makeButton(L.t("Edytuj cfg", "Edit cfg"), v -> editCfg());
+                  btnExport = makeButton(L.t("Eksportuj cfg na urządzenie", "Export cfg to device"), v -> exportCfgDialog());
+                  btnSkin = makeButton(L.t("Skórka sterowania (PNG)", "Control skin (PNG)"), v -> skinMenu());
+                  btnTheme = makeButton(L.t("Motyw", "Theme"), v -> {
                       theme = (theme + 1) % 3;
                       getSharedPreferences("q3", MODE_PRIVATE).edit().putInt("theme", theme).apply();
                       applyTheme();
                   });
-                  btnLog = makeButton("Wyślij logi", v -> shareLogs());
+                  btnLog = makeButton(L.t("Wyślij logi", "Send logs"), v -> shareLogs());
+                  btnLang = makeButton(L.t("Język: Polski", "Language: English"), v -> languageDialog(true));
 
                   modLabel = new TextView(this);
                   modLabel.setText("Mod:");
@@ -502,9 +549,9 @@ jobs:
                       @Override
                       public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                           String item = (String) p.getItemAtPosition(pos);
-                          selectedMod = NO_MOD.equals(item) ? "" : item;
+                          selectedMod = noMod().equals(item) ? "" : item;
                           saveMod();
-                          btnPlay.setText(selectedMod.isEmpty() ? "GRAJ" : "GRAJ: " + selectedMod);
+                          btnPlay.setText(selectedMod.isEmpty() ? L.t("GRAJ", "PLAY") : L.t("GRAJ: ", "PLAY: ") + selectedMod);
                       }
 
                       @Override
@@ -525,9 +572,11 @@ jobs:
                   root.addView(btnCopy, lp());
                   root.addView(btnMod, lp());
                   root.addView(btnCfg, lp());
+                  root.addView(btnExport, lp());
                   root.addView(btnSkin, lp());
                   root.addView(btnTheme, lp());
                   root.addView(btnLog, lp());
+                  root.addView(btnLang, lp());
                   root.addView(status);
 
                   scroll = new ScrollView(this);
@@ -535,6 +584,13 @@ jobs:
                   setContentView(scroll);
 
                   applyTheme();
+
+                  // pierwszy start: wybor jezyka, potem (tylko raz) opis projektu
+                  if (!L.chosen(this)) {
+                      languageDialog(false);
+                  } else if (!getSharedPreferences("q3", MODE_PRIVATE).getBoolean("about_shown", false)) {
+                      showAbout();
+                  }
               }
 
               @Override
@@ -548,7 +604,7 @@ jobs:
 
               private void refreshMods() {
                   List<String> items = new ArrayList<>();
-                  items.add(NO_MOD);
+                  items.add(noMod());
 
                   File[] files = dataDir(this).listFiles();
                   if (files != null) {
@@ -581,7 +637,7 @@ jobs:
                       }
                   });
 
-                  int idx = items.indexOf(selectedMod.isEmpty() ? NO_MOD : selectedMod);
+                  int idx = items.indexOf(selectedMod.isEmpty() ? noMod() : selectedMod);
                   modSpinner.setSelection(idx >= 0 ? idx : 0);
               }
 
@@ -601,7 +657,7 @@ jobs:
                   dir.mkdirs();
 
                   StringBuilder sb = new StringBuilder();
-                  sb.append("Folder gry:\n").append(dir.getAbsolutePath()).append("\n\n");
+                  sb.append(L.t("Folder gry:\n", "Game folder:\n")).append(dir.getAbsolutePath()).append("\n\n");
 
                   File[] fs = dir.listFiles();
                   if (fs != null) Arrays.sort(fs);
@@ -630,14 +686,14 @@ jobs:
                   }
 
                   if (!missing.isEmpty()) {
-                      sb.append("\nBrakuje: ").append(String.join(", ", missing)).append("\n");
-                      sb.append("Quake 3 wymaga kompletu pak0 - pak8.\n");
+                      sb.append(L.t("\nBrakuje: ", "\nMissing: ")).append(String.join(", ", missing)).append("\n");
+                      sb.append(L.t("Quake 3 wymaga kompletu pak0 - pak8.\n", "Quake 3 needs the full set pak0 - pak8.\n"));
                   }
 
                   if (!selectedMod.isEmpty()) {
                       File md = new File(dataDir(this), selectedMod);
                       sb.append("\nMod: ").append(selectedMod)
-                          .append(" (").append(countPk3(md)).append(" plików pk3)\n");
+                          .append(" (").append(countPk3(md)).append(L.t(" plików pk3)\n", " pk3 files)\n"));
                   }
 
                   if (extra != null) sb.append("\n").append(extra);
@@ -647,13 +703,14 @@ jobs:
                   btnCopy.setEnabled(!busy);
                   btnMod.setEnabled(!busy);
                   btnCfg.setEnabled(!busy);
+                  btnExport.setEnabled(!busy);
                   btnSkin.setEnabled(!busy);
                   btnServers.setEnabled(!busy);
                   btnSettings.setEnabled(!busy);
               }
 
               private void setProgress(final String msg) {
-                  runOnUiThread(() -> status.setText("Kopiowanie w toku...\n\n" + msg));
+                  runOnUiThread(() -> status.setText(L.t("Kopiowanie w toku...\n\n", "Copying...\n\n") + msg));
               }
 
               private void pickPk3() {
@@ -698,6 +755,9 @@ jobs:
                   } else if (req == REQ_PICK_MOD) {
                       Uri tree = data.getData();
                       if (tree != null) copyModTree(tree);
+                  } else if (req == REQ_EXPORT_CFG) {
+                      Uri tree = data.getData();
+                      if (tree != null) exportCfgTo(tree);
                   }
               }
 
@@ -720,7 +780,7 @@ jobs:
               private void copyStream(Uri uri, File out, String label, long[] cnt) throws Exception {
                   try (InputStream in = getContentResolver().openInputStream(uri);
                        OutputStream os = new FileOutputStream(out)) {
-                      if (in == null) throw new Exception("Nie można otworzyć: " + label);
+                      if (in == null) throw new Exception(L.t("Nie można otworzyć: ", "Cannot open: ") + label);
 
                       byte[] buf = new byte[1 << 20];
                       int r;
@@ -733,7 +793,7 @@ jobs:
 
                           if (sinceUi > (8L << 20)) {
                               sinceUi = 0;
-                              setProgress(label + "\nSkopiowano łącznie: " + (cnt[0] >> 20) + " MB");
+                              setProgress(label + L.t("\nSkopiowano łącznie: ", "\nTotal copied: ") + (cnt[0] >> 20) + " MB");
                           }
                       }
                   }
@@ -741,7 +801,7 @@ jobs:
 
               private void copyFiles(final ArrayList<Uri> uris, final String sub) {
                   busy = true;
-                  refresh("Kopiuję...");
+                  refresh(L.t("Kopiuję...", "Copying..."));
 
                   new Thread(() -> {
                       File dir = new File(dataDir(this), sub);
@@ -762,12 +822,12 @@ jobs:
                               n++;
 
                               copyStream(u, new File(dir, name),
-                                  "Plik " + n + " / " + uris.size() + ": " + name, cnt);
+                                  L.t("Plik ", "File ") + n + " / " + uris.size() + ": " + name, cnt);
                           }
 
-                          result = "Gotowe. Skopiowano " + n + " plików (" + (cnt[0] >> 20) + " MB).";
+                          result = L.t("Gotowe. Skopiowano ", "Done. Copied ") + n + L.t(" plików (", " files (") + (cnt[0] >> 20) + " MB).";
                       } catch (Exception e) {
-                          result = "Błąd kopiowania: " + e;
+                          result = L.t("Błąd kopiowania: ", "Copy error: ") + e;
                       }
 
                       final String res = result;
@@ -781,7 +841,7 @@ jobs:
 
               private void copyModTree(final Uri tree) {
                   busy = true;
-                  refresh("Skanuję folder moda...");
+                  refresh(L.t("Skanuję folder moda...", "Scanning mod folder..."));
 
                   new Thread(() -> {
                       String result;
@@ -799,10 +859,10 @@ jobs:
                           folder = folder.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
 
                           if (folder.isEmpty()) {
-                              throw new Exception("Wybierz folder moda, a nie cały magazyn.");
+                              throw new Exception(L.t("Wybierz folder moda, a nie cały magazyn.", "Pick the mod folder, not the whole storage."));
                           }
                           if (folder.equals("baseq3")) {
-                              throw new Exception("To jest baseq3. Pliki pk3 gry kopiuj przyciskiem Kopiuj pliki gry.");
+                              throw new Exception(L.t("To jest baseq3. Pliki pk3 gry kopiuj przyciskiem Kopiuj pliki gry.", "This is baseq3. Copy the game pk3 files with the Copy game files button."));
                           }
 
                           File dest = new File(dataDir(this), folder);
@@ -814,10 +874,10 @@ jobs:
                           selectedMod = folder;
                           saveMod();
 
-                          result = "Mod \"" + folder + "\" skopiowany.\nPlików: " + cnt[1]
+                          result = L.t("Mod \"" + folder + "\" skopiowany.\nPlików: ", "Mod \"" + folder + "\" copied.\nFiles: ") + cnt[1]
                               + "  (" + (cnt[0] >> 20) + " MB)";
                       } catch (Exception e) {
-                          result = "Błąd kopiowania moda: " + e.getMessage();
+                          result = L.t("Błąd kopiowania moda: ", "Mod copy error: ") + e.getMessage();
                       }
 
                       final String res = result;
@@ -859,7 +919,7 @@ jobs:
                           } else {
                               Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, id);
                               copyStream(doc, new File(destDir, lname),
-                                  "Mod: " + modName + "\nPlik " + (cnt[1] + 1) + ": " + lname, cnt);
+                                  "Mod: " + modName + L.t("\nPlik ", "\nFile ") + (cnt[1] + 1) + ": " + lname, cnt);
                               cnt[1]++;
                           }
                       }
@@ -892,17 +952,201 @@ jobs:
                   File auto = new File(dataDir(this), "baseq3/autoexec.cfg");
                   if (!auto.exists()) {
                       files.add(auto);
-                      names.add("baseq3/autoexec.cfg (nowy)");
+                      names.add("baseq3/autoexec.cfg" + L.t(" (nowy)", " (new)"));
                   }
 
                   new AlertDialog.Builder(this)
-                      .setTitle("Edytuj plik cfg")
+                      .setTitle(L.t("Edytuj plik cfg", "Edit cfg file"))
                       .setItems(names.toArray(new String[0]), (dlg, which) -> {
                           Intent i = new Intent(this, CfgActivity.class);
                           i.putExtra("path", files.get(which).getAbsolutePath());
                           startActivity(i);
                       })
                       .show();
+              }
+
+              // ------------------------------------------------------------ jezyk i "o projekcie"
+
+              private void languageDialog(final boolean cancelable) {
+                  final boolean wasEn = L.en();
+                  String[] items = { "Polski", "English" };
+                  new AlertDialog.Builder(this)
+                      .setTitle("Język / Language")
+                      .setCancelable(cancelable)
+                      .setItems(items, (d, which) -> {
+                          boolean en = (which == 1);
+                          if (!L.chosen(this) || en != wasEn) {
+                              L.set(this, en);
+                              recreate();
+                          }
+                      })
+                      .show();
+              }
+
+              private void showAbout() {
+                  // pokazywane tylko raz
+                  getSharedPreferences("q3", MODE_PRIVATE).edit().putBoolean("about_shown", true).apply();
+
+                  String msg = L.t(
+                      "Quake III Arena na Androida.\n\n"
+                      + "Nieoficjalny port silnika Quake3e (SDL2 + renderer Vulkan) ze sterowaniem dotykowym: "
+                      + "własny układ przycisków, skórki PNG, lista serwerów, wybór moda i edycja plików cfg.\n\n"
+                      + "Aplikacja nie zawiera plików gry. Skopiuj własne pak0-pak8.pk3 przyciskiem "
+                      + "\"Kopiuj pliki gry\".\n\n"
+                      + "Ten komunikat pojawia się tylko przy pierwszym uruchomieniu.",
+                      "Quake III Arena for Android.\n\n"
+                      + "An unofficial port of the Quake3e engine (SDL2 + Vulkan renderer) with touch controls: "
+                      + "customizable button layout, PNG skins, server list, mod selection and cfg editing.\n\n"
+                      + "The app does not include the game files. Copy your own pak0-pak8.pk3 with the "
+                      + "\"Copy game files\" button.\n\n"
+                      + "This message is shown only on the first launch.");
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(L.t("O projekcie", "About this project"))
+                      .setMessage(msg)
+                      .setPositiveButton("OK", null)
+                      .show();
+              }
+
+              // ------------------------------------------------------------ eksport cfg na urzadzenie
+
+              private void exportCfgDialog() {
+                  String msg = L.t(
+                      "Pliki cfg (np. q3config.cfg, autoexec.cfg) zostaną skopiowane z folderu aplikacji "
+                      + "do wybranego folderu w pamięci telefonu, do podfolderu quake3e-cfg.\n\n"
+                      + "Wybierz folder docelowy (np. w Documents). Na Androidzie 11+ nie da się wybrać "
+                      + "głównego folderu Download - utwórz w nim własny podfolder.",
+                      "cfg files (e.g. q3config.cfg, autoexec.cfg) will be copied from the app folder "
+                      + "to a folder you choose on the phone, into a quake3e-cfg subfolder.\n\n"
+                      + "Choose the target folder (e.g. in Documents). On Android 11+ you cannot pick the "
+                      + "root Download folder - create your own subfolder there.");
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(L.t("Eksportuj cfg", "Export cfg"))
+                      .setMessage(msg)
+                      .setPositiveButton(L.t("WYBIERZ FOLDER", "CHOOSE FOLDER"), (d, w) ->
+                          startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_EXPORT_CFG))
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
+                      .show();
+              }
+
+              // zwraca id dokumentu potomka o danej nazwie albo null
+              private String findChild(Uri tree, String parentId, String name) {
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+                  Cursor c = getContentResolver().query(children,
+                      new String[] {
+                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                      }, null, null, null);
+                  if (c == null) return null;
+                  try {
+                      while (c.moveToNext()) {
+                          if (name.equals(c.getString(1))) return c.getString(0);
+                      }
+                  } finally {
+                      c.close();
+                  }
+                  return null;
+              }
+
+              private String childDir(Uri tree, String parentId, String name) throws Exception {
+                  String id = findChild(tree, parentId, name);
+                  if (id != null) return id;
+
+                  Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId);
+                  Uri u = DocumentsContract.createDocument(getContentResolver(), parent,
+                      DocumentsContract.Document.MIME_TYPE_DIR, name);
+                  if (u == null) {
+                      throw new Exception(L.t("Nie można utworzyć folderu: ", "Cannot create folder: ") + name);
+                  }
+                  return DocumentsContract.getDocumentId(u);
+              }
+
+              private void copyOut(Uri tree, String parentId, File src) throws Exception {
+                  // nadpisz istniejacy plik, zamiast tworzyc "nazwa (1).cfg"
+                  String old = findChild(tree, parentId, src.getName());
+                  if (old != null) {
+                      DocumentsContract.deleteDocument(getContentResolver(),
+                          DocumentsContract.buildDocumentUriUsingTree(tree, old));
+                  }
+
+                  Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId);
+                  Uri u = DocumentsContract.createDocument(getContentResolver(), parent,
+                      "application/octet-stream", src.getName());
+                  if (u == null) {
+                      throw new Exception(L.t("Nie można utworzyć pliku: ", "Cannot create file: ") + src.getName());
+                  }
+
+                  try (InputStream in = new java.io.FileInputStream(src);
+                       OutputStream os = getContentResolver().openOutputStream(u, "wt")) {
+                      if (os == null) {
+                          throw new Exception(L.t("Nie można zapisać: ", "Cannot write: ") + src.getName());
+                      }
+                      byte[] buf = new byte[65536];
+                      int r;
+                      while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
+                  }
+              }
+
+              private void exportCfgTo(final Uri tree) {
+                  busy = true;
+                  refresh(L.t("Eksportuję cfg...", "Exporting cfg..."));
+
+                  new Thread(() -> {
+                      String result;
+
+                      try {
+                          String rootId = DocumentsContract.getTreeDocumentId(tree);
+                          String outId = childDir(tree, rootId, "quake3e-cfg");
+                          int files = 0;
+
+                          File[] dirs = dataDir(this).listFiles();
+                          if (dirs != null) {
+                              Arrays.sort(dirs);
+                              for (File d : dirs) {
+                                  String dn = d.getName();
+                                  if (!d.isDirectory() || dn.equals("skin") || dn.startsWith(".")) continue;
+
+                                  File[] cfgs = d.listFiles();
+                                  if (cfgs == null) continue;
+                                  Arrays.sort(cfgs);
+
+                                  String subId = null;
+                                  for (File f : cfgs) {
+                                      String n = f.getName();
+                                      // launcher.cfg i touch.cfg launcher generuje przy kazdym starcie
+                                      if (!f.isFile() || !n.endsWith(".cfg")
+                                          || n.equals("launcher.cfg") || n.equals("touch.cfg")) continue;
+
+                                      if (subId == null) subId = childDir(tree, outId, dn);
+                                      copyOut(tree, subId, f);
+                                      files++;
+                                  }
+                              }
+                          }
+
+                          String where = rootId;
+                          int c = where.indexOf(':');
+                          if (c >= 0) where = where.substring(c + 1);
+                          where = (where.isEmpty() ? "" : where + "/") + "quake3e-cfg";
+
+                          if (files == 0) {
+                              result = L.t("Brak plików cfg do wyeksportowania.", "No cfg files to export.");
+                          } else {
+                              result = L.t("Wyeksportowano plików cfg: ", "cfg files exported: ") + files
+                                  + "\n" + where;
+                          }
+                      } catch (Exception e) {
+                          result = L.t("Błąd eksportu: ", "Export error: ") + e.getMessage();
+                      }
+
+                      final String res = result;
+                      runOnUiThread(() -> {
+                          busy = false;
+                          refresh(res);
+                          applyTheme();
+                      });
+                  }).start();
               }
 
               // ------------------------------------------------------------ skorka i motyw
@@ -991,7 +1235,7 @@ jobs:
                   modLabel.setTextColor(tx);
                   titleView.setTextColor(T_ACC[theme]);
                   for (Button b : allButtons) styleButton(b);
-                  btnTheme.setText("Motyw: " + THEME_NAMES[theme]);
+                  btnTheme.setText(L.t("Motyw: ", "Theme: ") + themeName());
 
                   getWindow().setStatusBarColor(bg);
                   getWindow().setNavigationBarColor(bg);
@@ -1001,12 +1245,12 @@ jobs:
 
               private void skinMenu() {
                   String[] items = {
-                      "Wczytaj obrazki PNG (z telefonu)",
-                      "Usuń wczytaną skórkę",
-                      "Pokaż nazwy plików"
+                      L.t("Wczytaj obrazki PNG (z telefonu)", "Load PNG images (from phone)"),
+                      L.t("Usuń wczytaną skórkę", "Remove loaded skin"),
+                      L.t("Pokaż nazwy plików", "Show file names")
                   };
                   new AlertDialog.Builder(this)
-                      .setTitle("Skórka sterowania")
+                      .setTitle(L.t("Skórka sterowania", "Control skin"))
                       .setItems(items, (dlg, which) -> {
                           if (which == 0) {
                               pickSkin();
@@ -1035,12 +1279,13 @@ jobs:
                           if (f.delete()) n++;
                       }
                   }
-                  refresh("Usunięto plików skórki: " + n);
+                  refresh(L.t("Usunięto plików skórki: ", "Skin files removed: ") + n);
                   applyTheme();
               }
 
               private void showSkinHelp() {
-                  String msg = "Wczytane pliki trafiają do folderu skin w katalogu gry. "
+                  String msg = L.t(
+                      "Wczytane pliki trafiają do folderu skin w katalogu gry. "
                       + "Nazwy (małe litery, .png):\n\n"
                       + "Joystick: stick_base, stick_knob\n"
                       + "Ogień: btn_fire\n"
@@ -1051,9 +1296,21 @@ jobs:
                       + "Własny przycisk: btn_ + napis na przycisku, np. btn_f1, btn_e\n"
                       + "Tło launchera: background\n\n"
                       + "Obrazek jest skalowany do koła przycisku (najlepiej kwadrat "
-                      + "z przezroczystym tłem). Skórka działa od następnego uruchomienia gry.";
+                      + "z przezroczystym tłem). Skórka działa od następnego uruchomienia gry.",
+                      "Loaded files go to the skin folder in the game directory. "
+                      + "Names (lowercase, .png):\n\n"
+                      + "Joystick: stick_base, stick_knob\n"
+                      + "Fire: btn_fire\n"
+                      + "Jump: btn_skok, Crouch: btn_kuc\n"
+                      + "Weapon: btn_bronplus, btn_bronminus\n"
+                      + "TAB: btn_tab, ESC: btn_esc\n"
+                      + "Menu: btn_up, btn_down, btn_left, btn_right, btn_enter\n"
+                      + "Custom button: btn_ + the button label, e.g. btn_f1, btn_e\n"
+                      + "Launcher background: background\n\n"
+                      + "The image is scaled to the button circle (best: a square "
+                      + "with a transparent background). The skin applies from the next game launch.");
                   new AlertDialog.Builder(this)
-                      .setTitle("Nazwy plików PNG")
+                      .setTitle(L.t("Nazwy plików PNG", "PNG file names"))
                       .setMessage(msg)
                       .setPositiveButton("OK", null)
                       .show();
@@ -1068,7 +1325,7 @@ jobs:
 
               private void launchGame(String connect) {
                   if (!hasPak0()) {
-                      Toast.makeText(this, "Brak pak0.pk3. Skopiuj pliki gry.", Toast.LENGTH_LONG).show();
+                      Toast.makeText(this, L.t("Brak pak0.pk3. Skopiuj pliki gry.", "pak0.pk3 missing. Copy the game files."), Toast.LENGTH_LONG).show();
                       return;
                   }
 
@@ -1077,7 +1334,7 @@ jobs:
                   if (Q3Activity.running) {
                       if (connect != null) {
                           Toast.makeText(this,
-                              "Gra już działa. Zamknij ją (menu gry > Quit) i wybierz serwer ponownie.",
+                              L.t("Gra już działa. Zamknij ją (menu gry > Quit) i wybierz serwer ponownie.", "The game is already running. Close it (game menu > Quit) and pick the server again."),
                               Toast.LENGTH_LONG).show();
                           return;
                       }
@@ -1128,11 +1385,11 @@ jobs:
                   final List<String[]> list = loadServers();
                   final List<String> items = new ArrayList<>();
                   for (String[] s : list) items.add(s[0] + "  (" + s[1] + ")");
-                  items.add("+ Dodaj serwer...");
-                  items.add("Połącz z innym IP...");
+                  items.add(L.t("+ Dodaj serwer...", "+ Add server..."));
+                  items.add(L.t("Połącz z innym IP...", "Connect to another IP..."));
 
                   final AlertDialog dlg = new AlertDialog.Builder(this)
-                      .setTitle("Serwery: dotknij, aby połączyć (przytrzymaj = opcje)")
+                      .setTitle(L.t("Serwery: dotknij, aby połączyć (przytrzymaj = opcje)", "Servers: tap to connect (long press = options)"))
                       .setItems(items.toArray(new String[0]), (d, which) -> {
                           if (which < list.size()) {
                               launchGame(list.get(which)[1]);
@@ -1159,7 +1416,7 @@ jobs:
                   final List<String[]> list = loadServers();
                   if (pos >= list.size()) return;
 
-                  String[] items = { "Połącz", "Edytuj", "Usuń" };
+                  String[] items = { L.t("Połącz", "Connect"), L.t("Edytuj", "Edit"), L.t("Usuń", "Delete") };
                   new AlertDialog.Builder(this)
                       .setTitle(list.get(pos)[0])
                       .setItems(items, (d, which) -> {
@@ -1188,10 +1445,10 @@ jobs:
 
                   LinearLayout box = dialogBox();
                   final EditText name = new EditText(this);
-                  name.setHint("Nazwa (np. Mój serwer)");
+                  name.setHint(L.t("Nazwa (np. Mój serwer)", "Name (e.g. My server)"));
                   name.setSingleLine(true);
                   final EditText addr = new EditText(this);
-                  addr.setHint("Adres IP:port (np. 192.168.0.5:27960)");
+                  addr.setHint(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
                   addr.setSingleLine(true);
 
                   if (idx >= 0 && idx < list.size()) {
@@ -1202,13 +1459,13 @@ jobs:
                   box.addView(addr);
 
                   new AlertDialog.Builder(this)
-                      .setTitle(idx >= 0 ? "Edytuj serwer" : "Dodaj serwer")
+                      .setTitle(idx >= 0 ? L.t("Edytuj serwer", "Edit server") : L.t("Dodaj serwer", "Add server"))
                       .setView(box)
-                      .setPositiveButton("ZAPISZ", (d, w) -> {
+                      .setPositiveButton(L.t("ZAPISZ", "SAVE"), (d, w) -> {
                           String a = addr.getText().toString().trim();
                           String n = name.getText().toString().trim();
                           if (!validAddr(a)) {
-                              Toast.makeText(this, "Nieprawidłowy adres", Toast.LENGTH_LONG).show();
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
                               return;
                           }
                           if (n.isEmpty()) n = a;
@@ -1220,32 +1477,32 @@ jobs:
                           saveServers(list);
                           serversDialog();
                       })
-                      .setNegativeButton("ANULUJ", (d, w) -> serversDialog())
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), (d, w) -> serversDialog())
                       .show();
               }
 
               private void quickConnectDialog() {
                   LinearLayout box = dialogBox();
                   final EditText addr = new EditText(this);
-                  addr.setHint("Adres IP:port (np. 192.168.0.5:27960)");
+                  addr.setHint(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
                   addr.setSingleLine(true);
                   box.addView(addr);
 
                   new AlertDialog.Builder(this)
-                      .setTitle("Połącz z IP")
+                      .setTitle(L.t("Połącz z IP", "Connect to IP"))
                       .setView(box)
-                      .setPositiveButton("POŁĄCZ", (d, w) -> {
+                      .setPositiveButton(L.t("POŁĄCZ", "CONNECT"), (d, w) -> {
                           String a = addr.getText().toString().trim();
                           if (!validAddr(a)) {
-                              Toast.makeText(this, "Nieprawidłowy adres", Toast.LENGTH_LONG).show();
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
                               return;
                           }
                           launchGame(a);
                       })
-                      .setNeutralButton("ZAPISZ NA LIŚCIE", (d, w) -> {
+                      .setNeutralButton(L.t("ZAPISZ NA LIŚCIE", "SAVE TO LIST"), (d, w) -> {
                           String a = addr.getText().toString().trim();
                           if (!validAddr(a)) {
-                              Toast.makeText(this, "Nieprawidłowy adres", Toast.LENGTH_LONG).show();
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
                               return;
                           }
                           List<String[]> list = loadServers();
@@ -1253,7 +1510,7 @@ jobs:
                           saveServers(list);
                           serversDialog();
                       })
-                      .setNegativeButton("ANULUJ", null)
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
                       .show();
               }
 
@@ -1289,7 +1546,7 @@ jobs:
 
                   LinearLayout box = dialogBox();
 
-                  box.addView(dialogLabel("Nick gracza"));
+                  box.addView(dialogLabel(L.t("Nick gracza", "Player name")));
                   final EditText name = new EditText(this);
                   name.setSingleLine(true);
                   name.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
@@ -1298,8 +1555,8 @@ jobs:
                   name.setText(curName);
                   box.addView(name);
 
-                  box.addView(dialogLabel("Limit FPS"));
-                  final String[] fpsLabels = { "30", "45", "60", "90", "120", "bez limitu" };
+                  box.addView(dialogLabel(L.t("Limit FPS", "FPS limit")));
+                  final String[] fpsLabels = { "30", "45", "60", "90", "120", L.t("bez limitu", "unlimited") };
                   final int[] fpsVals = { 30, 45, 60, 90, 120, 0 };
                   final Spinner fps = new Spinner(this);
                   ArrayAdapter<String> ad = new ArrayAdapter<>(this,
@@ -1327,11 +1584,11 @@ jobs:
                   }
                   int prog = Math.round((curSens - 1f) * 2f);
                   sens.setProgress(Math.max(0, Math.min(38, prog)));
-                  sensLabel.setText("Czułość: " + (1f + sens.getProgress() * 0.5f));
+                  sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + sens.getProgress() * 0.5f));
                   sens.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                       @Override
                       public void onProgressChanged(SeekBar s, int p, boolean user) {
-                          sensLabel.setText("Czułość: " + (1f + p * 0.5f));
+                          sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + p * 0.5f));
                       }
 
                       @Override
@@ -1345,13 +1602,43 @@ jobs:
                   box.addView(sensLabel);
                   box.addView(sens);
 
+                  final TextView fovLabel = dialogLabel("");
+                  final SeekBar fov = new SeekBar(this);
+                  fov.setMax(80);
+                  int curFov = sp.getInt("fov", -1);
+                  if (curFov <= 0) {
+                      try {
+                          curFov = Math.round(Float.parseFloat(readCfg("cg_fov", "90")));
+                      } catch (Exception e) {
+                          curFov = 90;
+                      }
+                  }
+                  fov.setProgress(Math.max(0, Math.min(80, curFov - 60)));
+                  fovLabel.setText("FOV: " + (60 + fov.getProgress()));
+                  fov.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar sb, int p, boolean user) {
+                          fovLabel.setText("FOV: " + (60 + p));
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar sb) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar sb) {
+                      }
+                  });
+                  box.addView(fovLabel);
+                  box.addView(fov);
+
                   ScrollView sv = new ScrollView(this);
                   sv.addView(box);
 
                   new AlertDialog.Builder(this)
-                      .setTitle("Ustawienia gry")
+                      .setTitle(L.t("Ustawienia gry", "Game settings"))
                       .setView(sv)
-                      .setPositiveButton("ZAPISZ", (d, w) -> {
+                      .setPositiveButton(L.t("ZAPISZ", "SAVE"), (d, w) -> {
                           String n = name.getText().toString()
                               .replace("\"", "").replace(";", "").replace("\\", "")
                               .replace("\n", " ").trim();
@@ -1363,22 +1650,23 @@ jobs:
                           }
                           ed.putInt("fps", fpsVals[fps.getSelectedItemPosition()]);
                           ed.putFloat("sens", 1f + sens.getProgress() * 0.5f);
+                          ed.putInt("fov", 60 + fov.getProgress());
                           ed.apply();
-                          Toast.makeText(this, "Zapisano. Zadziała od następnego uruchomienia gry.",
+                          Toast.makeText(this, L.t("Zapisano. Zadziała od następnego uruchomienia gry.", "Saved. Applies from the next game launch."),
                               Toast.LENGTH_LONG).show();
                       })
-                      .setNeutralButton("PRZYWRÓĆ", (d, w) -> {
-                          sp.edit().remove("name").remove("fps").remove("sens").apply();
-                          Toast.makeText(this, "Przywrócono domyślne (FPS 60, reszta z gry).",
+                      .setNeutralButton(L.t("PRZYWRÓĆ", "RESET"), (d, w) -> {
+                          sp.edit().remove("name").remove("fps").remove("sens").remove("fov").apply();
+                          Toast.makeText(this, L.t("Przywrócono domyślne (FPS 60, reszta z gry).", "Defaults restored (FPS 60, the rest from the game)."),
                               Toast.LENGTH_LONG).show();
                       })
-                      .setNegativeButton("ANULUJ", null)
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
                       .show();
               }
 
               private static String tail(File f, int max) {
                   try {
-                      if (!f.exists()) return "(brak pliku)\n";
+                      if (!f.exists()) return L.t("(brak pliku)\n", "(no file)\n");
                       RandomAccessFile r = new RandomAccessFile(f, "r");
                       long len = r.length();
                       long start = Math.max(0, len - max);
@@ -1388,7 +1676,7 @@ jobs:
                       r.close();
                       return new String(b, "UTF-8");
                   } catch (Exception e) {
-                      return "(błąd: " + e + ")\n";
+                      return L.t("(błąd: ", "(error: ") + e + ")\n";
                   }
               }
 
@@ -1407,7 +1695,7 @@ jobs:
                       if (sb.length() > max) sb.delete(0, sb.length() - max);
                       return sb.toString();
                   } catch (Exception e) {
-                      return "(błąd logcat: " + e + ")\n";
+                      return L.t("(błąd logcat: ", "(logcat error: ") + e + ")\n";
                   }
               }
 
@@ -1437,7 +1725,7 @@ jobs:
                           s.putExtra(Intent.EXTRA_SUBJECT, "Quake3e log");
                           s.putExtra(Intent.EXTRA_TEXT, text);
 
-                          startActivity(Intent.createChooser(s, "Wyślij logi"));
+                          startActivity(Intent.createChooser(s, L.t("Wyślij logi", "Send logs")));
                       });
                   }).start();
               }
@@ -1540,6 +1828,7 @@ jobs:
 
               public TouchPad(Context ctx) {
                   super(ctx);
+                  L.init(ctx);
                   dp = ctx.getResources().getDisplayMetrics().density;
                   prefs = ctx.getSharedPreferences("q3", Context.MODE_PRIVATE);
                   File sd = ctx.getExternalFilesDir(null);
@@ -1562,6 +1851,21 @@ jobs:
                   text.setTextAlign(Paint.Align.CENTER);
                   text.setTextSize(12 * dp);
                   text.setFakeBoldText(true);
+              }
+
+              // nazwa na przycisku zalezna od jezyka (zapisany w ukladzie napis zostaje polski,
+              // dzieki temu skorki btn_skok itd. i zapisane uklady dzialaja w obu jezykach)
+              private static String disp(String l) {
+                  if (!L.en()) return l;
+                  switch (l) {
+                      case "OGIEŃ": return "FIRE";
+                      case "SKOK": return "JUMP";
+                      case "KUC": return "CROUCH";
+                      case "BROŃ+": return "WPN+";
+                      case "BROŃ−": return "WPN−";
+                      case "SPACJA": return "SPACE";
+                      default: return l;
+                  }
               }
 
               public void setListener(Listener l) {
@@ -1744,7 +2048,7 @@ jobs:
 
               public String buttonLabel(int i) {
                   ArrayList<Btn> l = editList();
-                  return (i >= 0 && i < l.size()) ? l.get(i).label : "";
+                  return (i >= 0 && i < l.size()) ? disp(l.get(i).label) : "";
               }
 
               public void resizeButton(int i, float deltaDp) {
@@ -2155,7 +2459,7 @@ jobs:
                       }
                       c.drawCircle(b.cx, b.cy, b.r, fill);
                       if (!edit) c.drawCircle(b.cx, b.cy, b.r, ring);
-                      c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+                      c.drawText(disp(b.label), b.cx, b.cy + text.getTextSize() / 3, text);
                   }
 
                   if (edit) c.drawCircle(b.cx, b.cy, b.r, editRing);
@@ -2200,8 +2504,8 @@ jobs:
                   if (editMode) {
                       if (editGame) drawStick(c, true);
                       for (Btn b : editList()) drawBtn(c, b, false, true);
-                      c.drawText("Przeciągnij = przenieś   Dotknij = opcje   ["
-                          + (editGame ? "układ GRA" : "układ MENU") + "]",
+                      c.drawText(L.t("Przeciągnij = przenieś   Dotknij = opcje   [", "Drag = move   Tap = options   [")
+                          + (editGame ? L.t("układ GRA", "GAME layout") : L.t("układ MENU", "MENU layout")) + "]",
                           sw / 2f, 100 * dp, text);
                       return;
                   }
@@ -2274,6 +2578,7 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                  L.init(this);
 
                   running = true;
 
@@ -2359,6 +2664,10 @@ jobs:
                       float sens = sp.getFloat("sens", -1f);
                       if (sens > 0f) sb.append("seta sensitivity \"").append(sens).append("\"\n");
 
+                      // FOV ustawiony w launcherze (cg_fov, poziomy kat widzenia)
+                      int fov = sp.getInt("fov", -1);
+                      if (fov >= 30 && fov <= 160) sb.append("seta cg_fov \"").append(fov).append("\"\n");
+
                       FileWriter lw = new FileWriter(new File(p, "baseq3/launcher.cfg"), false);
                       lw.write(sb.toString());
                       lw.close();
@@ -2390,14 +2699,22 @@ jobs:
 
               // ------------------------------------------------------------- lista klawiszy
 
+              // keyCanon = zapisywana (polska) nazwa, keyLabels = to, co widac na liscie
+              private final ArrayList<String> keyCanon = new ArrayList<>();
+
               private void addKey(String label, int code) {
-                  keyLabels.add(label);
+                  addKey(label, label, code);
+              }
+
+              private void addKey(String canon, String shown, int code) {
+                  keyCanon.add(canon);
+                  keyLabels.add(shown);
                   keyCodes.add(code);
               }
 
               private void buildKeys() {
-                  addKey("OGIEŃ (lewy przycisk myszy)", 0);
-                  addKey("SPACJA", KeyEvent.KEYCODE_SPACE);
+                  addKey("OGIEŃ (lewy przycisk myszy)", L.t("OGIEŃ (lewy przycisk myszy)", "FIRE (left mouse button)"), 0);
+                  addKey("SPACJA", L.t("SPACJA", "SPACE"), KeyEvent.KEYCODE_SPACE);
                   addKey("ENTER", KeyEvent.KEYCODE_ENTER);
                   addKey("TAB", KeyEvent.KEYCODE_TAB);
                   addKey("ESC", KeyEvent.KEYCODE_ESCAPE);
@@ -2405,7 +2722,7 @@ jobs:
                   addKey("CTRL", KeyEvent.KEYCODE_CTRL_LEFT);
                   addKey("ALT", KeyEvent.KEYCODE_ALT_LEFT);
                   addKey("BACKSPACE", KeyEvent.KEYCODE_DEL);
-                  addKey("~ (konsola)", KeyEvent.KEYCODE_GRAVE);
+                  addKey("~ (konsola)", L.t("~ (konsola)", "~ (console)"), KeyEvent.KEYCODE_GRAVE);
                   for (int i = 0; i < 26; i++) {
                       addKey(String.valueOf((char) ('A' + i)), KeyEvent.KEYCODE_A + i);
                   }
@@ -2444,9 +2761,9 @@ jobs:
 
               private void showKeyDialog(final KeyPicked cb) {
                   new AlertDialog.Builder(this)
-                      .setTitle("Wybierz klawisz")
+                      .setTitle(L.t("Wybierz klawisz", "Choose key"))
                       .setItems(keyLabels.toArray(new String[0]), (dlg, which) ->
-                          cb.picked(shortLabel(keyLabels.get(which)), keyCodes.get(which)))
+                          cb.picked(shortLabel(keyCanon.get(which)), keyCodes.get(which)))
                       .show();
               }
 
@@ -2470,30 +2787,30 @@ jobs:
                       ViewGroup.LayoutParams.MATCH_PARENT,
                       ViewGroup.LayoutParams.MATCH_PARENT));
 
-                  toggle = makeBarButton("GRA", v ->
+                  toggle = makeBarButton(L.t("GRA", "GAME"), v ->
                       applyState(state == S_GAME ? S_MENU : S_GAME));
 
                   // pokazuje klawiature ekranowa (tekst trafia do konsoli, czatu, pol w menu)
-                  kbBtn = makeBarButton("KLAWIATURA", v ->
+                  kbBtn = makeBarButton(L.t("KLAWIATURA", "KEYBOARD"), v ->
                       SDLActivity.showTextInput(0, 0, 100, 100));
 
-                  editBtn = makeBarButton("UKŁAD", v -> {
+                  editBtn = makeBarButton(L.t("UKŁAD", "LAYOUT"), v -> {
                       pad.setEditGame(true);
-                      switchBtn.setText("UKŁAD: GRA");
+                      switchBtn.setText(L.t("UKŁAD: GRA", "LAYOUT: GAME"));
                       applyState(S_EDIT);
                   });
 
-                  addBtn = makeBarButton("+ DODAJ", v ->
+                  addBtn = makeBarButton(L.t("+ DODAJ", "+ ADD"), v ->
                       showKeyDialog((label, code) -> pad.addButton(label, code)));
 
-                  switchBtn = makeBarButton("UKŁAD: GRA", v -> {
+                  switchBtn = makeBarButton(L.t("UKŁAD: GRA", "LAYOUT: GAME"), v -> {
                       pad.setEditGame(!pad.isEditGame());
-                      switchBtn.setText(pad.isEditGame() ? "UKŁAD: GRA" : "UKŁAD: MENU");
+                      switchBtn.setText(pad.isEditGame() ? L.t("UKŁAD: GRA", "LAYOUT: GAME") : L.t("UKŁAD: MENU", "LAYOUT: MENU"));
                   });
 
                   resetBtn = makeBarButton("RESET", v -> pad.resetLayout());
 
-                  doneBtn = makeBarButton("GOTOWE", v -> applyState(S_MENU));
+                  doneBtn = makeBarButton(L.t("GOTOWE", "DONE"), v -> applyState(S_MENU));
 
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -2526,7 +2843,7 @@ jobs:
                   pad.setEditMode(s == S_EDIT);
                   pad.setMenuMode(s != S_GAME);
 
-                  toggle.setText(s == S_GAME ? "MENU" : "GRA");
+                  toggle.setText(s == S_GAME ? "MENU" : L.t("GRA", "GAME"));
 
                   setVisible(toggle, s != S_EDIT);
                   setVisible(kbBtn, s == S_MENU);
@@ -2552,9 +2869,9 @@ jobs:
               @Override
               public void onEditTap(final int index) {
                   runOnUiThread(() -> {
-                      String[] items = { "Większy", "Mniejszy", "Zmień klawisz", "Usuń" };
+                      String[] items = { L.t("Większy", "Bigger"), L.t("Mniejszy", "Smaller"), L.t("Zmień klawisz", "Change key"), L.t("Usuń", "Delete") };
                       new AlertDialog.Builder(this)
-                          .setTitle("Przycisk: " + pad.buttonLabel(index))
+                          .setTitle(L.t("Przycisk: ", "Button: ") + pad.buttonLabel(index))
                           .setItems(items, (dlg, which) -> {
                               if (which == 0) {
                                   pad.resizeButton(index, 6);
