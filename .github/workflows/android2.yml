@@ -183,8 +183,8 @@ jobs:
                   applicationId 'org.quake3e.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 15
-                  versionName '2.4-jezyk-fov-export'
+                  versionCode 16
+                  versionName '2.5-quake-launcher'
 
                   ndk {
                       abiFilters 'arm64-v8a'
@@ -225,6 +225,7 @@ jobs:
                       android:label="Quake3e"
                       android:screenOrientation="landscape"
                       android:configChanges="orientation|screenSize"
+                      android:windowSoftInputMode="adjustResize"
                       android:theme="@android:style/Theme.Material.NoActionBar">
 
                       <intent-filter>
@@ -420,6 +421,7 @@ jobs:
           import android.graphics.Bitmap;
           import android.graphics.BitmapFactory;
           import android.graphics.Color;
+          import android.graphics.PorterDuff;
           import android.graphics.Typeface;
           import android.graphics.drawable.BitmapDrawable;
           import android.graphics.drawable.GradientDrawable;
@@ -430,13 +432,15 @@ jobs:
           import android.text.InputFilter;
           import android.provider.DocumentsContract;
           import android.provider.OpenableColumns;
+          import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
-          import android.widget.AdapterView;
+          import android.view.inputmethod.EditorInfo;
           import android.widget.ArrayAdapter;
           import android.widget.Button;
-          import android.widget.LinearLayout;
           import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.SeekBar;
           import android.widget.Spinner;
@@ -460,35 +464,50 @@ jobs:
               private static final int REQ_PICK_MOD = 2;
               private static final int REQ_PICK_SKIN = 3;
               private static final int REQ_EXPORT_CFG = 4;
-              private static String noMod() {
-                  return L.t("baseq3 (bez moda)", "baseq3 (no mod)");
-              }
+              private static final int REQ_PICK_TA = 5;
+              private static final int REQ_PICK_MODPK3 = 6;
 
-              private String themeName() {
-                  return theme == 0 ? "Quake" : (theme == 1 ? L.t("Ciemny", "Dark") : L.t("Jasny", "Light"));
-              }
+              private static final int TAB_PLAY = 0;
+              private static final int TAB_SERVERS = 1;
+              private static final int TAB_SETTINGS = 2;
+              private static final int TAB_FILES = 3;
+              private static final int TAB_MORE = 4;
+
+              // Team Arena to osobny katalog gry (fs_game missionpack), a nie zwykly mod
+              private static final String TA_DIR = "missionpack";
+
               private static final int[] T_BG = { 0xFF0A0605, 0xFF121212, 0xFFF2F2F2 };
               private static final int[] T_PANEL = { 0xFF241915, 0xFF1E1E1E, 0xFFFFFFFF };
               private static final int[] T_TEXT = { 0xFFE9D8B8, 0xFFEEEEEE, 0xFF202020 };
+              private static final int[] T_DIM = { 0xFFA8957A, 0xFF9A9A9A, 0xFF606060 };
               private static final int[] T_ACC = { 0xFFCC2A14, 0xFF3D8BFD, 0xFF1565C0 };
               private static final int[] T_BTN_TOP = { 0xFF4A3426, 0xFF303030, 0xFFFFFFFF };
               private static final int[] T_BTN_BOT = { 0xFF1F1511, 0xFF1A1A1A, 0xFFD6D6D6 };
               private static final int[] T_BTN_TEXT = { 0xFFF3DFB9, 0xFFEEEEEE, 0xFF202020 };
 
-              private TextView status;
-              private Button btnPlay, btnServers, btnSettings, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog, btnExport, btnLang;
-              private TextView titleView;
-              private final List<Button> allButtons = new ArrayList<>();
-              private TextView modLabel;
-              private ScrollView scroll;
+              private final Typeface COND = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+
+              private FrameLayout bgRoot;
+              private LinearLayout panel, content, playBox;
+              private TextView railTitle, tabTitle, statusBar, playLabel;
+              private View panelRule;
+              private ScrollView contentScroll;
+              private final TextView[] tabViews = new TextView[5];
+              private Button btnPlay;
+
               private int theme = 0;
-              private Spinner modSpinner;
+              private int curTab = TAB_PLAY;
               private volatile boolean busy = false;
               private String selectedMod = "";
+              private ArrayList<Uri> pendingModPk3;
 
               static File dataDir(Activity a) {
                   File d = a.getExternalFilesDir(null);
                   return d != null ? d : a.getFilesDir();
+              }
+
+              private String themeName() {
+                  return theme == 0 ? "Quake" : (theme == 1 ? L.t("Ciemny", "Dark") : L.t("Jasny", "Light"));
               }
 
               private void saveMod() {
@@ -496,24 +515,31 @@ jobs:
                       .edit().putString("mod", selectedMod).apply();
               }
 
-              private Button makeButton(String label, View.OnClickListener l) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setOnClickListener(l);
-                  allButtons.add(b);
-                  return b;
-              }
-
               private int dp(float v) {
                   return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
               }
 
-              private LinearLayout.LayoutParams lp() {
-                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                  p.topMargin = dp(8);
-                  return p;
+              private static int alpha(int c, int a) {
+                  return (c & 0x00FFFFFF) | (a << 24);
               }
+
+              private static int shade(int c, float f) {
+                  int r = Math.min(255, (int) (Color.red(c) * f));
+                  int g = Math.min(255, (int) (Color.green(c) * f));
+                  int b = Math.min(255, (int) (Color.blue(c) * f));
+                  return Color.rgb(r, g, b);
+              }
+
+              private boolean idle() {
+                  if (busy) {
+                      Toast.makeText(this, L.t("Trwa kopiowanie, poczekaj.", "Copying in progress, please wait."),
+                          Toast.LENGTH_SHORT).show();
+                      return false;
+                  }
+                  return true;
+              }
+
+              // ------------------------------------------------------------------ cykl zycia
 
               @Override
               protected void onCreate(Bundle b) {
@@ -521,121 +547,409 @@ jobs:
                   setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
                   L.init(this);
 
-                  selectedMod = getSharedPreferences("q3", MODE_PRIVATE).getString("mod", "");
-                  theme = getSharedPreferences("q3", MODE_PRIVATE).getInt("theme", 0) % 3;
+                  SharedPreferences sp = getSharedPreferences("q3", MODE_PRIVATE);
+                  selectedMod = sp.getString("mod", "");
+                  theme = sp.getInt("theme", 0) % 3;
+                  if (b != null) curTab = b.getInt("tab", TAB_PLAY);
 
-                  float dp = getResources().getDisplayMetrics().density;
-                  int pad = (int) (16 * dp);
-
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  // przyciski po lewej, a po prawej zostaje miejsce na logo z tla
-                  int rightPad = (int) (getResources().getDisplayMetrics().widthPixels * 0.42f);
-                  root.setPadding(pad, pad, rightPad, pad);
-
-                  titleView = new TextView(this);
-                  titleView.setText("QUAKE III ARENA");
-                  titleView.setTextSize(24);
-                  titleView.setTypeface(Typeface.DEFAULT_BOLD);
-                  titleView.setLetterSpacing(0.08f);
-
-                  btnPlay = makeButton(L.t("GRAJ", "PLAY"), v -> launchGame(null));
-                  btnServers = makeButton(L.t("Serwery (Connect)", "Servers (Connect)"), v -> serversDialog());
-                  btnSettings = makeButton(L.t("Ustawienia gry (nick, FPS, czułość, FOV)", "Game settings (name, FPS, sensitivity, FOV)"), v -> settingsDialog());
-                  btnCopy = makeButton(L.t("Kopiuj pliki gry (.pk3)", "Copy game files (.pk3)"), v -> pickPk3());
-                  btnMod = makeButton(L.t("Dodaj moda (folder)", "Add mod (folder)"), v -> pickModFolder());
-                  btnCfg = makeButton(L.t("Edytuj cfg", "Edit cfg"), v -> editCfg());
-                  btnExport = makeButton(L.t("Eksportuj cfg na urządzenie", "Export cfg to device"), v -> exportCfgDialog());
-                  btnSkin = makeButton(L.t("Skórka sterowania (PNG)", "Control skin (PNG)"), v -> skinMenu());
-                  btnTheme = makeButton(L.t("Motyw", "Theme"), v -> {
-                      theme = (theme + 1) % 3;
-                      getSharedPreferences("q3", MODE_PRIVATE).edit().putInt("theme", theme).apply();
-                      applyTheme();
-                  });
-                  btnLog = makeButton(L.t("Wyślij logi", "Send logs"), v -> shareLogs());
-                  btnLang = makeButton(L.t("Język: Polski", "Language: English"), v -> languageDialog(true));
-
-                  modLabel = new TextView(this);
-                  modLabel.setText("Mod:");
-                  modLabel.setTextSize(15);
-                  modLabel.setPadding(0, pad, 0, 0);
-
-                  modSpinner = new Spinner(this);
-                  modSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                      @Override
-                      public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                          String item = (String) p.getItemAtPosition(pos);
-                          selectedMod = noMod().equals(item) ? "" : item;
-                          saveMod();
-                          btnPlay.setText(selectedMod.isEmpty() ? L.t("GRAJ", "PLAY") : L.t("GRAJ: ", "PLAY: ") + selectedMod);
-                      }
-
-                      @Override
-                      public void onNothingSelected(AdapterView<?> p) {
-                      }
-                  });
-
-                  status = new TextView(this);
-                  status.setTextSize(15);
-                  status.setPadding(0, pad, 0, 0);
-
-                  root.addView(titleView);
-                  root.addView(btnPlay, lp());
-                  root.addView(btnServers, lp());
-                  root.addView(btnSettings, lp());
-                  root.addView(modLabel);
-                  root.addView(modSpinner);
-                  root.addView(btnCopy, lp());
-                  root.addView(btnMod, lp());
-                  root.addView(btnCfg, lp());
-                  root.addView(btnExport, lp());
-                  root.addView(btnSkin, lp());
-                  root.addView(btnTheme, lp());
-                  root.addView(btnLog, lp());
-                  root.addView(btnLang, lp());
-                  root.addView(status);
-
-                  scroll = new ScrollView(this);
-                  scroll.addView(root);
-                  setContentView(scroll);
-
+                  buildUi();
                   applyTheme();
 
                   // pierwszy start: wybor jezyka, potem (tylko raz) opis projektu
                   if (!L.chosen(this)) {
                       languageDialog(false);
-                  } else if (!getSharedPreferences("q3", MODE_PRIVATE).getBoolean("about_shown", false)) {
+                  } else if (!sp.getBoolean("about_shown", false)) {
                       showAbout();
                   }
               }
 
               @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  out.putInt("tab", curTab);
+              }
+
+              @Override
               protected void onResume() {
                   super.onResume();
-                  if (!busy) {
-                      refresh(null);
-                      applyTheme();
+                  if (!busy && content != null) {
+                      updatePlay();
+                      // zakladka ustawien ma niezapisane pola, nie przebudowujemy jej
+                      if (curTab != TAB_SETTINGS) renderTab();
                   }
               }
 
-              private void refreshMods() {
-                  List<String> items = new ArrayList<>();
-                  items.add(noMod());
+              // ------------------------------------------------------------------ szkielet interfejsu
 
-                  File[] files = dataDir(this).listFiles();
-                  if (files != null) {
-                      Arrays.sort(files);
-                      for (File f : files) {
-                          String n = f.getName();
-                          if (f.isDirectory() && !n.equals("baseq3") && !n.equals("skin") && !n.startsWith(".")) {
-                              items.add(n);
-                          }
-                      }
+              private void buildUi() {
+                  int sw = getResources().getDisplayMetrics().widthPixels;
+                  bgRoot = new FrameLayout(this);
+
+                  LinearLayout main = new LinearLayout(this);
+                  main.setOrientation(LinearLayout.HORIZONTAL);
+                  main.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+                  // --- lewa szyna z zakladkami
+                  LinearLayout rail = new LinearLayout(this);
+                  rail.setOrientation(LinearLayout.VERTICAL);
+
+                  railTitle = new TextView(this);
+                  railTitle.setText("QUAKE III\nARENA");
+                  railTitle.setTextSize(14);
+                  railTitle.setTypeface(COND);
+                  railTitle.setGravity(Gravity.CENTER);
+                  railTitle.setLetterSpacing(0.1f);
+                  railTitle.setShadowLayer(6f, 0f, 0f, 0xFF000000);
+                  railTitle.setPadding(0, dp(2), 0, dp(6));
+                  rail.addView(railTitle, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  String[] names = {
+                      L.t("GRA", "PLAY"),
+                      L.t("SERWERY", "SERVERS"),
+                      L.t("USTAWIENIA", "SETTINGS"),
+                      L.t("PLIKI", "FILES"),
+                      L.t("WIĘCEJ", "MORE")
+                  };
+                  for (int i = 0; i < names.length; i++) {
+                      TextView t = new TextView(this);
+                      t.setText(names[i]);
+                      t.setTextSize(13);
+                      t.setTypeface(COND);
+                      t.setAllCaps(true);
+                      t.setLetterSpacing(0.06f);
+                      t.setGravity(Gravity.CENTER);
+                      t.setPadding(dp(4), dp(8), dp(4), dp(8));
+                      final int idx = i;
+                      t.setOnClickListener(v -> showTab(idx));
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                      lp.topMargin = dp(5);
+                      rail.addView(t, lp);
+                      tabViews[i] = t;
                   }
+                  main.addView(rail, new LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.MATCH_PARENT));
 
+                  // --- srodkowy panel z trescia zakladki
+                  panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+                  tabTitle = new TextView(this);
+                  tabTitle.setTextSize(20);
+                  tabTitle.setTypeface(COND);
+                  tabTitle.setAllCaps(true);
+                  tabTitle.setLetterSpacing(0.1f);
+                  panel.addView(tabTitle, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  panelRule = new View(this);
+                  LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(2));
+                  rl.topMargin = dp(2);
+                  panel.addView(panelRule, rl);
+
+                  contentScroll = new ScrollView(this);
+                  contentScroll.setVerticalScrollBarEnabled(false);
+                  content = new LinearLayout(this);
+                  content.setOrientation(LinearLayout.VERTICAL);
+                  contentScroll.addView(content);
+                  panel.addView(contentScroll, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  statusBar = new TextView(this);
+                  statusBar.setTextSize(12);
+                  statusBar.setMaxLines(4);
+                  statusBar.setPadding(0, dp(6), 0, 0);
+                  statusBar.setVisibility(View.GONE);
+                  panel.addView(statusBar, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(
+                      0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                  pl.leftMargin = dp(8);
+                  main.addView(panel, pl);
+
+                  // --- prawa kolumna: duzy przycisk GRAJ pod prawym kciukiem, logo z tla zostaje widoczne
+                  LinearLayout right = new LinearLayout(this);
+                  right.setOrientation(LinearLayout.VERTICAL);
+                  right.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+
+                  playBox = new LinearLayout(this);
+                  playBox.setOrientation(LinearLayout.VERTICAL);
+                  playBox.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                  playLabel = new TextView(this);
+                  playLabel.setTextSize(13);
+                  playLabel.setTypeface(COND);
+                  playLabel.setGravity(Gravity.CENTER);
+                  playLabel.setLetterSpacing(0.08f);
+                  playBox.addView(playLabel, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  btnPlay = new Button(this);
+                  btnPlay.setText(L.t("GRAJ", "PLAY"));
+                  btnPlay.setOnClickListener(v -> launchGame(null));
+                  LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+                  bl.topMargin = dp(6);
+                  playBox.addView(btnPlay, bl);
+
+                  right.addView(playBox, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  int rw = Math.max(dp(150), Math.min(dp(250), (int) (sw * 0.27f)));
+                  LinearLayout.LayoutParams rcl = new LinearLayout.LayoutParams(
+                      rw, ViewGroup.LayoutParams.MATCH_PARENT);
+                  rcl.leftMargin = dp(8);
+                  main.addView(right, rcl);
+
+                  bgRoot.addView(main, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  setContentView(bgRoot);
+              }
+
+              private GradientDrawable panelBg() {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(alpha(T_PANEL[theme], 0xE0));
+                  g.setCornerRadius(dp(3));
+                  g.setStroke(dp(2), alpha(T_ACC[theme], 0x99));
+                  return g;
+              }
+
+              private GradientDrawable bevel(int top, int bottom, int stroke) {
+                  GradientDrawable g = new GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM, new int[] { top, bottom });
+                  g.setCornerRadius(dp(3));
+                  g.setStroke(dp(2), stroke);
+                  return g;
+              }
+
+              private void styleTab(TextView t, boolean active) {
+                  int acc = T_ACC[theme];
+                  t.setBackground(active
+                      ? bevel(acc, shade(acc, 0.5f), shade(acc, 1.35f))
+                      : bevel(T_BTN_TOP[theme], T_BTN_BOT[theme], alpha(acc, 0x66)));
+                  t.setTextColor(active ? 0xFFFFFFFF : T_BTN_TEXT[theme]);
+              }
+
+              // styl "Quake": kanciaste, metaliczne przyciski z kolorowa ramka, GRAJ w kolorze akcentu
+              private void styleButton(Button b, boolean primary) {
+                  int acc = T_ACC[theme];
+
+                  int top = primary ? acc : T_BTN_TOP[theme];
+                  int bot = primary ? shade(acc, 0.55f) : T_BTN_BOT[theme];
+                  int stroke = primary ? shade(acc, 1.35f) : acc;
+                  int txt = primary ? 0xFFFFFFFF : T_BTN_TEXT[theme];
+
+                  StateListDrawable sl = new StateListDrawable();
+                  sl.addState(new int[] { -android.R.attr.state_enabled },
+                      bevel(0x33808080, 0x33808080, 0x44808080));
+                  sl.addState(new int[] { android.R.attr.state_pressed },
+                      bevel(shade(acc, 1.15f), shade(acc, 0.7f), 0xFFFFFFFF));
+                  sl.addState(new int[] {}, bevel(top, bot, stroke));
+
+                  b.setBackground(sl);
+                  b.setTextColor(new ColorStateList(
+                      new int[][] { new int[] { -android.R.attr.state_enabled }, new int[] {} },
+                      new int[] { (txt & 0x00FFFFFF) | 0x66000000, txt }));
+                  b.setTypeface(COND);
+                  b.setAllCaps(true);
+                  b.setLetterSpacing(0.05f);
+                  b.setStateListAnimator(null);
+                  b.setMinHeight(dp(46));
+                  b.setMinimumHeight(dp(46));
+                  b.setPadding(dp(12), dp(8), dp(12), dp(8));
+              }
+
+              private Bitmap loadBackground() {
+                  try {
+                      File f = new File(new File(dataDir(this), "skin"), "background.png");
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      if (f.exists()) {
+                          o.inJustDecodeBounds = true;
+                          BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                          int s = 1;
+                          while (Math.max(o.outWidth, o.outHeight) / s > 1600) s *= 2;
+                          o.inJustDecodeBounds = false;
+                          o.inSampleSize = s;
+                          return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                      }
+                      return BitmapFactory.decodeStream(getAssets().open("skin/background.png"));
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private void applyBackground() {
+                  Bitmap img = (theme == 2) ? null : loadBackground();
+                  if (img != null) {
+                      bgRoot.setBackground(new BitmapDrawable(getResources(), img));
+                  } else {
+                      bgRoot.setBackgroundColor(T_BG[theme]);
+                  }
+              }
+
+              private void applyTheme() {
+                  int bg = T_BG[theme];
+                  int acc = T_ACC[theme];
+
+                  applyBackground();
+                  panel.setBackground(panelBg());
+                  playBox.setBackground(panelBg());
+                  railTitle.setTextColor(theme == 2 ? acc : 0xFFFFFFFF);
+                  tabTitle.setTextColor(acc);
+                  panelRule.setBackgroundColor(acc);
+                  statusBar.setTextColor(T_DIM[theme]);
+                  playLabel.setTextColor(T_TEXT[theme]);
+
+                  styleButton(btnPlay, true);
+                  btnPlay.setTextSize(22);
+
+                  getWindow().setStatusBarColor(bg);
+                  getWindow().setNavigationBarColor(bg);
+
+                  updatePlay();
+                  renderTab();
+              }
+
+              // ------------------------------------------------------------------ zakladki
+
+              private void showTab(int idx) {
+                  curTab = idx;
+                  renderTab();
+                  contentScroll.post(() -> contentScroll.scrollTo(0, 0));
+              }
+
+              private void renderTab() {
+                  if (content == null) return;
+                  final int sy = contentScroll.getScrollY();
+
+                  for (int i = 0; i < tabViews.length; i++) styleTab(tabViews[i], i == curTab);
+
+                  String[] titles = {
+                      L.t("Wybierz grę", "Select game"),
+                      L.t("Serwery", "Servers"),
+                      L.t("Ustawienia gry", "Game settings"),
+                      L.t("Pliki i mody", "Files and mods"),
+                      L.t("Więcej", "More")
+                  };
+                  tabTitle.setText(titles[curTab]);
+
+                  content.removeAllViews();
+                  switch (curTab) {
+                      case TAB_SERVERS: buildServersTab(); break;
+                      case TAB_SETTINGS: buildSettingsTab(); break;
+                      case TAB_FILES: buildFilesTab(); break;
+                      case TAB_MORE: buildMoreTab(); break;
+                      default: buildPlayTab(); break;
+                  }
+                  contentScroll.post(() -> contentScroll.scrollTo(0, sy));
+              }
+
+              private void refresh(String extra) {
+                  String m = extra == null ? "" : extra;
+                  statusBar.setText(m);
+                  statusBar.setVisibility(m.isEmpty() ? View.GONE : View.VISIBLE);
+                  updatePlay();
+                  if (curTab != TAB_SETTINGS) renderTab();
+              }
+
+              private void setProgress(final String msg) {
+                  runOnUiThread(() -> {
+                      statusBar.setText(L.t("Kopiowanie w toku...\n", "Copying...\n") + msg);
+                      statusBar.setVisibility(View.VISIBLE);
+                  });
+              }
+
+              // ------------------------------------------------------------------ male klocki UI
+
+              private LinearLayout.LayoutParams mw(int topDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  p.topMargin = dp(topDp);
+                  return p;
+              }
+
+              private void addSection(String text) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setAllCaps(true);
+                  t.setTextSize(12);
+                  t.setTypeface(COND);
+                  t.setLetterSpacing(0.14f);
+                  t.setTextColor(T_ACC[theme]);
+                  t.setPadding(0, dp(12), 0, dp(4));
+                  content.addView(t, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  View r = new View(this);
+                  r.setBackgroundColor(alpha(T_ACC[theme], 0x66));
+                  content.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+              }
+
+              private TextView addText(String text, float sp, boolean dim) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(sp);
+                  t.setTextColor(dim ? T_DIM[theme] : T_TEXT[theme]);
+                  content.addView(t, mw(6));
+                  return t;
+              }
+
+              private Button addButton(String label, boolean primary, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(l);
+                  styleButton(b, primary);
+                  content.addView(b, mw(8));
+                  return b;
+              }
+
+              private void addPair(String l1, View.OnClickListener c1, String l2, View.OnClickListener c2) {
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+
+                  Button a = new Button(this);
+                  a.setText(l1);
+                  a.setOnClickListener(c1);
+                  styleButton(a, false);
+                  LinearLayout.LayoutParams pa = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  pa.rightMargin = dp(4);
+                  row.addView(a, pa);
+
+                  Button b = new Button(this);
+                  b.setText(l2);
+                  b.setOnClickListener(c2);
+                  styleButton(b, false);
+                  LinearLayout.LayoutParams pb = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  pb.leftMargin = dp(4);
+                  row.addView(b, pb);
+
+                  content.addView(row, mw(8));
+              }
+
+              private EditText styledEdit() {
+                  EditText e = new EditText(this);
+                  e.setSingleLine(true);
+                  e.setTextSize(15);
+                  e.setTextColor(T_TEXT[theme]);
+                  e.setHintTextColor(T_DIM[theme]);
+                  e.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_DONE);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(theme == 2 ? 0xFFFFFFFF : 0x66000000);
+                  g.setCornerRadius(dp(3));
+                  g.setStroke(dp(1), alpha(T_ACC[theme], 0x99));
+                  e.setBackground(g);
+                  e.setPadding(dp(10), dp(10), dp(10), dp(10));
+                  return e;
+              }
+
+              private Spinner styledSpinner(String[] items) {
                   final int tx = T_TEXT[theme];
                   final int dd = T_PANEL[theme];
-                  modSpinner.setAdapter(new ArrayAdapter<String>(this,
+                  Spinner s = new Spinner(this);
+                  s.setAdapter(new ArrayAdapter<String>(this,
                       android.R.layout.simple_spinner_dropdown_item, items) {
                       @Override
                       public View getView(int p, View cv, ViewGroup parent) {
@@ -652,10 +966,23 @@ jobs:
                           return v;
                       }
                   });
-
-                  int idx = items.indexOf(selectedMod.isEmpty() ? noMod() : selectedMod);
-                  modSpinner.setSelection(idx >= 0 ? idx : 0);
+                  if (s.getBackground() != null) {
+                      s.getBackground().setColorFilter(tx, PorterDuff.Mode.SRC_ATOP);
+                  }
+                  return s;
               }
+
+              private SeekBar styledSeek(int max) {
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(max);
+                  sb.setPadding(dp(14), dp(10), dp(14), dp(10));
+                  ColorStateList c = ColorStateList.valueOf(T_ACC[theme]);
+                  sb.setProgressTintList(c);
+                  sb.setThumbTintList(c);
+                  return sb;
+              }
+
+              // ------------------------------------------------------------------ zakladka GRA
 
               private static int countPk3(File dir) {
                   int n = 0;
@@ -668,68 +995,578 @@ jobs:
                   return n;
               }
 
-              private void refresh(String extra) {
-                  File dir = new File(dataDir(this), "baseq3");
-                  dir.mkdirs();
+              private boolean hasPak0() {
+                  File f = new File(dataDir(this), "baseq3/pak0.pk3");
+                  return f.exists() && f.length() > 0;
+              }
 
-                  StringBuilder sb = new StringBuilder();
-                  sb.append(L.t("Folder gry:\n", "Game folder:\n")).append(dir.getAbsolutePath()).append("\n\n");
+              private boolean hasTa() {
+                  File f = new File(new File(dataDir(this), TA_DIR), "pak0.pk3");
+                  return f.exists() && f.length() > 0;
+              }
 
-                  File[] fs = dir.listFiles();
-                  if (fs != null) Arrays.sort(fs);
-
-                  boolean pak0 = false;
-                  List<String> missing = new ArrayList<>();
-
-                  for (int i = 0; i <= 8; i++) {
-                      File f = new File(dir, "pak" + i + ".pk3");
-                      if (f.exists() && f.length() > 0) {
-                          sb.append(f.getName()).append("  ")
-                              .append(f.length() / 1048576).append(" MB\n");
-                          if (i == 0) pak0 = true;
-                      } else {
-                          missing.add("pak" + i + ".pk3");
-                      }
-                  }
-
-                  if (fs != null) {
-                      for (File f : fs) {
+              private List<String> listMods() {
+                  List<String> items = new ArrayList<>();
+                  File[] files = dataDir(this).listFiles();
+                  if (files != null) {
+                      Arrays.sort(files);
+                      for (File f : files) {
                           String n = f.getName();
-                          if (n.endsWith(".pk3") && !n.matches("pak[0-8]\\.pk3")) {
-                              sb.append(n).append("  ").append(f.length() / 1048576).append(" MB\n");
+                          if (f.isDirectory() && !n.equals("baseq3") && !n.equals(TA_DIR)
+                              && !n.equals("skin") && !n.startsWith(".")) {
+                              items.add(n);
                           }
                       }
                   }
-
-                  if (!missing.isEmpty()) {
-                      sb.append(L.t("\nBrakuje: ", "\nMissing: ")).append(String.join(", ", missing)).append("\n");
-                      sb.append(L.t("Quake 3 wymaga kompletu pak0 - pak8.\n", "Quake 3 needs the full set pak0 - pak8.\n"));
-                  }
-
-                  if (!selectedMod.isEmpty()) {
-                      File md = new File(dataDir(this), selectedMod);
-                      sb.append("\nMod: ").append(selectedMod)
-                          .append(" (").append(countPk3(md)).append(L.t(" plików pk3)\n", " pk3 files)\n"));
-                  }
-
-                  if (extra != null) sb.append("\n").append(extra);
-
-                  status.setText(sb.toString());
-                  btnPlay.setEnabled(pak0 && !busy);
-                  btnCopy.setEnabled(!busy);
-                  btnMod.setEnabled(!busy);
-                  btnCfg.setEnabled(!busy);
-                  btnExport.setEnabled(!busy);
-                  btnSkin.setEnabled(!busy);
-                  btnServers.setEnabled(!busy);
-                  btnSettings.setEnabled(!busy);
+                  return items;
               }
 
-              private void setProgress(final String msg) {
-                  runOnUiThread(() -> status.setText(L.t("Kopiowanie w toku...\n\n", "Copying...\n\n") + msg));
+              private void updatePlay() {
+                  if (btnPlay == null) return;
+
+                  if (!selectedMod.isEmpty() && !selectedMod.equals(TA_DIR)
+                      && !new File(dataDir(this), selectedMod).isDirectory()) {
+                      selectedMod = "";
+                      saveMod();
+                  }
+
+                  boolean ta = TA_DIR.equals(selectedMod);
+                  String name = selectedMod.isEmpty() ? "QUAKE III ARENA"
+                      : (ta ? "TEAM ARENA" : "MOD: " + selectedMod.toUpperCase(Locale.ROOT));
+                  playLabel.setText(name);
+                  btnPlay.setEnabled(hasPak0() && (!ta || hasTa()) && !busy);
+              }
+
+              private void addGameRow(final String id, String title, String sub, final boolean isMod) {
+                  boolean sel = selectedMod.equals(id);
+                  int acc = T_ACC[theme];
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.VERTICAL);
+                  row.setPadding(dp(14), dp(9), dp(14), dp(9));
+                  row.setBackground(sel
+                      ? bevel(shade(acc, 0.85f), shade(acc, 0.4f), shade(acc, 1.35f))
+                      : bevel(T_BTN_TOP[theme], T_BTN_BOT[theme], alpha(acc, 0x66)));
+
+                  TextView t = new TextView(this);
+                  t.setText(title);
+                  t.setTextSize(16);
+                  t.setTypeface(COND);
+                  t.setLetterSpacing(0.05f);
+                  t.setTextColor(sel ? 0xFFFFFFFF : T_BTN_TEXT[theme]);
+                  row.addView(t);
+
+                  TextView s = new TextView(this);
+                  s.setText(sub);
+                  s.setTextSize(12);
+                  s.setTextColor(sel ? 0xCCFFFFFF : T_DIM[theme]);
+                  row.addView(s);
+
+                  row.setOnClickListener(v -> {
+                      selectedMod = id;
+                      saveMod();
+                      updatePlay();
+                      renderTab();
+                  });
+                  if (isMod) {
+                      row.setOnLongClickListener(v -> {
+                          modOptions(id);
+                          return true;
+                      });
+                  }
+                  content.addView(row, mw(6));
+              }
+
+              private void buildPlayTab() {
+                  boolean pak0 = hasPak0();
+
+                  addSection(L.t("Gra", "Game"));
+                  addGameRow("", "QUAKE III ARENA",
+                      pak0 ? "baseq3  ·  pak0 OK"
+                           : L.t("baseq3  ·  brak pak0.pk3, dodaj w zakładce PLIKI",
+                                 "baseq3  ·  pak0.pk3 missing, add it in FILES"),
+                      false);
+                  addGameRow(TA_DIR, "TEAM ARENA",
+                      hasTa() ? "missionpack  ·  " + countPk3(new File(dataDir(this), TA_DIR)) + " pk3"
+                              : L.t("missionpack  ·  brak plików, dodaj w zakładce PLIKI",
+                                    "missionpack  ·  files missing, add them in FILES"),
+                      false);
+
+                  List<String> mods = listMods();
+                  addSection(L.t("Mody", "Mods"));
+                  if (mods.isEmpty()) {
+                      addText(L.t("Brak modów. Dodaj je w zakładce PLIKI (folder moda albo pliki pk3).",
+                                  "No mods yet. Add them in FILES (mod folder or pk3 files)."), 13, true);
+                  } else {
+                      for (String m : mods) {
+                          addGameRow(m, m.toUpperCase(Locale.ROOT),
+                              countPk3(new File(dataDir(this), m)) + L.t(" plików pk3  ·  przytrzymaj = opcje",
+                                                                        " pk3 files  ·  long press = options"),
+                              true);
+                      }
+                  }
+
+                  // brakujace pak-i
+                  List<String> missing = new ArrayList<>();
+                  File base = new File(dataDir(this), "baseq3");
+                  for (int i = 0; i <= 8; i++) {
+                      File f = new File(base, "pak" + i + ".pk3");
+                      if (!(f.exists() && f.length() > 0)) missing.add("pak" + i + ".pk3");
+                  }
+                  if (!missing.isEmpty()) {
+                      addSection(L.t("Uwaga", "Warning"));
+                      addText(L.t("Brakuje: ", "Missing: ") + String.join(", ", missing) + "\n"
+                          + L.t("Quake 3 wymaga kompletu pak0 - pak8.", "Quake 3 needs the full set pak0 - pak8."), 12, true);
+                  }
+              }
+
+              private void modOptions(final String id) {
+                  String[] items = { L.t("Usuń moda z telefonu", "Delete mod from phone") };
+                  new AlertDialog.Builder(this)
+                      .setTitle(id)
+                      .setItems(items, (d, which) ->
+                          new AlertDialog.Builder(this)
+                              .setTitle(L.t("Usunąć moda?", "Delete mod?"))
+                              .setMessage(L.t("Folder \"" + id + "\" zostanie usunięty razem z zawartością (kopia w aplikacji, oryginał na telefonie zostaje).",
+                                              "Folder \"" + id + "\" will be deleted with its contents (the in-app copy, your original stays on the phone)."))
+                              .setPositiveButton(L.t("USUŃ", "DELETE"), (d2, w2) -> deleteMod(id))
+                              .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
+                              .show())
+                      .show();
+              }
+
+              private static void deleteRecursive(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) {
+                      for (File k : kids) deleteRecursive(k);
+                  }
+                  f.delete();
+              }
+
+              private void deleteMod(final String id) {
+                  if (!idle()) return;
+                  busy = true;
+                  refresh(L.t("Usuwam moda...", "Deleting mod..."));
+                  new Thread(() -> {
+                      deleteRecursive(new File(dataDir(this), id));
+                      runOnUiThread(() -> {
+                          busy = false;
+                          if (selectedMod.equals(id)) {
+                              selectedMod = "";
+                              saveMod();
+                          }
+                          refresh(L.t("Usunięto moda: ", "Mod deleted: ") + id);
+                      });
+                  }).start();
+              }
+
+              // ------------------------------------------------------------------ zakladka SERWERY
+
+              private static String enc(String s) {
+                  return s.replace("%", "%25").replace(";", "%3B").replace("|", "%7C");
+              }
+
+              private static String dec(String s) {
+                  return s.replace("%7C", "|").replace("%3B", ";").replace("%25", "%");
+              }
+
+              private static boolean validAddr(String a) {
+                  return a.matches("[A-Za-z0-9.:_\\-\\[\\]]{1,100}");
+              }
+
+              private List<String[]> loadServers() {
+                  List<String[]> out = new ArrayList<>();
+                  String s = getSharedPreferences("q3", MODE_PRIVATE).getString("servers", "");
+                  for (String e : s.split(";")) {
+                      if (e.isEmpty()) continue;
+                      String[] p = e.split("\\|");
+                      if (p.length >= 2) out.add(new String[] { dec(p[0]), dec(p[1]) });
+                  }
+                  return out;
+              }
+
+              private void saveServers(List<String[]> list) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String[] s : list) {
+                      if (sb.length() > 0) sb.append(';');
+                      sb.append(enc(s[0])).append('|').append(enc(s[1]));
+                  }
+                  getSharedPreferences("q3", MODE_PRIVATE).edit().putString("servers", sb.toString()).apply();
+              }
+
+              private void buildServersTab() {
+                  List<String[]> list = loadServers();
+
+                  addSection(L.t("Lista serwerów", "Server list"));
+                  if (list.isEmpty()) {
+                      addText(L.t("Brak zapisanych serwerów. Dodaj serwer albo połącz się bezpośrednio z IP.",
+                                  "No saved servers. Add one or connect straight to an IP."), 13, true);
+                  } else {
+                      addText(L.t("Dotknij, aby połączyć. Przytrzymaj lub użyj \u2026 dla opcji.",
+                                  "Tap to connect. Long press or use \u2026 for options."), 12, true);
+                  }
+
+                  int acc = T_ACC[theme];
+                  for (int i = 0; i < list.size(); i++) {
+                      final int pos = i;
+                      final String[] srv = list.get(i);
+
+                      LinearLayout row = new LinearLayout(this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.setPadding(dp(14), dp(6), dp(4), dp(6));
+                      row.setBackground(bevel(T_BTN_TOP[theme], T_BTN_BOT[theme], alpha(acc, 0x66)));
+
+                      LinearLayout txt = new LinearLayout(this);
+                      txt.setOrientation(LinearLayout.VERTICAL);
+
+                      TextView n = new TextView(this);
+                      n.setText(srv[0]);
+                      n.setTextSize(16);
+                      n.setTypeface(COND);
+                      n.setTextColor(T_BTN_TEXT[theme]);
+                      txt.addView(n);
+
+                      TextView a = new TextView(this);
+                      a.setText(srv[1]);
+                      a.setTextSize(12);
+                      a.setTextColor(T_DIM[theme]);
+                      txt.addView(a);
+
+                      row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                      TextView more = new TextView(this);
+                      more.setText("\u2026");
+                      more.setTextSize(22);
+                      more.setGravity(Gravity.CENTER);
+                      more.setTextColor(T_BTN_TEXT[theme]);
+                      more.setOnClickListener(v -> serverOptions(pos));
+                      row.addView(more, new LinearLayout.LayoutParams(dp(52), dp(46)));
+
+                      row.setOnClickListener(v -> launchGame(srv[1]));
+                      row.setOnLongClickListener(v -> {
+                          serverOptions(pos);
+                          return true;
+                      });
+                      content.addView(row, mw(6));
+                  }
+
+                  addPair(L.t("+ DODAJ SERWER", "+ ADD SERVER"), v -> editServerDialog(-1),
+                      L.t("POŁĄCZ Z IP", "CONNECT TO IP"), v -> quickConnectDialog());
+              }
+
+              private void serverOptions(final int pos) {
+                  final List<String[]> list = loadServers();
+                  if (pos >= list.size()) return;
+
+                  String[] items = { L.t("Połącz", "Connect"), L.t("Edytuj", "Edit"), L.t("Usuń", "Delete") };
+                  new AlertDialog.Builder(this)
+                      .setTitle(list.get(pos)[0])
+                      .setItems(items, (d, which) -> {
+                          if (which == 0) {
+                              launchGame(list.get(pos)[1]);
+                          } else if (which == 1) {
+                              editServerDialog(pos);
+                          } else {
+                              list.remove(pos);
+                              saveServers(list);
+                              renderTab();
+                          }
+                      })
+                      .show();
+              }
+
+              private LinearLayout dialogBox() {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(20), dp(8), dp(20), 0);
+                  return box;
+              }
+
+              private EditText dialogEdit(String hint) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine(true);
+                  e.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_DONE);
+                  return e;
+              }
+
+              private void editServerDialog(final int idx) {
+                  final List<String[]> list = loadServers();
+
+                  LinearLayout box = dialogBox();
+                  final EditText name = dialogEdit(L.t("Nazwa (np. Mój serwer)", "Name (e.g. My server)"));
+                  final EditText addr = dialogEdit(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
+
+                  if (idx >= 0 && idx < list.size()) {
+                      name.setText(list.get(idx)[0]);
+                      addr.setText(list.get(idx)[1]);
+                  }
+                  box.addView(name);
+                  box.addView(addr);
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(idx >= 0 ? L.t("Edytuj serwer", "Edit server") : L.t("Dodaj serwer", "Add server"))
+                      .setView(box)
+                      .setPositiveButton(L.t("ZAPISZ", "SAVE"), (d, w) -> {
+                          String a = addr.getText().toString().trim();
+                          String n = name.getText().toString().trim();
+                          if (!validAddr(a)) {
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          if (n.isEmpty()) n = a;
+                          if (idx >= 0 && idx < list.size()) {
+                              list.set(idx, new String[] { n, a });
+                          } else {
+                              list.add(new String[] { n, a });
+                          }
+                          saveServers(list);
+                          showTab(TAB_SERVERS);
+                      })
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
+                      .show();
+              }
+
+              private void quickConnectDialog() {
+                  LinearLayout box = dialogBox();
+                  final EditText addr = dialogEdit(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
+                  box.addView(addr);
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(L.t("Połącz z IP", "Connect to IP"))
+                      .setView(box)
+                      .setPositiveButton(L.t("POŁĄCZ", "CONNECT"), (d, w) -> {
+                          String a = addr.getText().toString().trim();
+                          if (!validAddr(a)) {
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          launchGame(a);
+                      })
+                      .setNeutralButton(L.t("ZAPISZ NA LIŚCIE", "SAVE TO LIST"), (d, w) -> {
+                          String a = addr.getText().toString().trim();
+                          if (!validAddr(a)) {
+                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          List<String[]> list = loadServers();
+                          list.add(new String[] { a, a });
+                          saveServers(list);
+                          showTab(TAB_SERVERS);
+                      })
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
+                      .show();
+              }
+
+              // ------------------------------------------------------------------ zakladka USTAWIENIA
+
+              // odczyt wartości z q3config.cfg (linie: seta nazwa "wartosc")
+              private String readCfg(String cvar, String def) {
+                  File dir = new File(dataDir(this), selectedMod.isEmpty() ? "baseq3" : selectedMod);
+                  File f = new File(dir, "q3config.cfg");
+                  if (!f.exists()) f = new File(new File(dataDir(this), "baseq3"), "q3config.cfg");
+                  if (!f.exists()) return def;
+
+                  String t = tail(f, 200000);
+                  for (String line : t.split("\n")) {
+                      String l = line.trim();
+                      if (l.startsWith("seta " + cvar + " ")) {
+                          int a = l.indexOf('"');
+                          int b = l.lastIndexOf('"');
+                          if (a >= 0 && b > a) return l.substring(a + 1, b);
+                      }
+                  }
+                  return def;
+              }
+
+              private void buildSettingsTab() {
+                  final SharedPreferences sp = getSharedPreferences("q3", MODE_PRIVATE);
+
+                  addSection(L.t("Gracz", "Player"));
+                  addText(L.t("Nick gracza", "Player name"), 13, false);
+                  final EditText name = styledEdit();
+                  name.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
+                  String curName = sp.getString("name", null);
+                  if (curName == null) curName = readCfg("name", "UnnamedPlayer");
+                  name.setText(curName);
+                  content.addView(name, mw(4));
+
+                  addSection(L.t("Wydajność", "Performance"));
+                  addText(L.t("Limit FPS", "FPS limit"), 13, false);
+                  final String[] fpsLabels = { "30", "45", "60", "90", "120", L.t("bez limitu", "unlimited") };
+                  final int[] fpsVals = { 30, 45, 60, 90, 120, 0 };
+                  final Spinner fps = styledSpinner(fpsLabels);
+                  int curFps = sp.getInt("fps", 60);
+                  int sel = 2;
+                  for (int i = 0; i < fpsVals.length; i++) {
+                      if (fpsVals[i] == curFps) sel = i;
+                  }
+                  fps.setSelection(sel);
+                  content.addView(fps, mw(4));
+
+                  addText(L.t("Silnik kodu modów (QVM)", "Mod code engine (QVM)"), 13, false);
+                  final String[] vmLabels = {
+                      L.t("Interpreter (stabilny)", "Interpreter (stable)"),
+                      L.t("JIT (szybszy)", "JIT (faster)")
+                  };
+                  final Spinner vm = styledSpinner(vmLabels);
+                  vm.setSelection(sp.getInt("vm", 1) == 2 ? 1 : 0);
+                  content.addView(vm, mw(4));
+                  addText(L.t("JIT przyspiesza duże mody i Team Arena. Jeśli mod się wiesza albo wyrzuca do launchera, wróć do Interpretera.",
+                              "JIT speeds up big mods and Team Arena. If a mod hangs or drops you back to the launcher, go back to the Interpreter."), 11, true);
+
+                  addSection(L.t("Sterowanie i obraz", "Controls and video"));
+
+                  final TextView sensLabel = new TextView(this);
+                  sensLabel.setTextSize(13);
+                  sensLabel.setTextColor(T_TEXT[theme]);
+                  content.addView(sensLabel, mw(6));
+                  final SeekBar sens = styledSeek(38);
+                  float curSens = sp.getFloat("sens", -1f);
+                  if (curSens <= 0) {
+                      try {
+                          curSens = Float.parseFloat(readCfg("sensitivity", "5"));
+                      } catch (Exception e) {
+                          curSens = 5f;
+                      }
+                  }
+                  int prog = Math.round((curSens - 1f) * 2f);
+                  sens.setProgress(Math.max(0, Math.min(38, prog)));
+                  sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + sens.getProgress() * 0.5f));
+                  sens.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar s, int p, boolean user) {
+                          sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + p * 0.5f));
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar s) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar s) {
+                      }
+                  });
+                  content.addView(sens, mw(0));
+
+                  final TextView fovLabel = new TextView(this);
+                  fovLabel.setTextSize(13);
+                  fovLabel.setTextColor(T_TEXT[theme]);
+                  content.addView(fovLabel, mw(6));
+                  final SeekBar fov = styledSeek(80);
+                  int curFov = sp.getInt("fov", -1);
+                  if (curFov <= 0) {
+                      try {
+                          curFov = Math.round(Float.parseFloat(readCfg("cg_fov", "90")));
+                      } catch (Exception e) {
+                          curFov = 90;
+                      }
+                  }
+                  fov.setProgress(Math.max(0, Math.min(80, curFov - 60)));
+                  fovLabel.setText("FOV: " + (60 + fov.getProgress()));
+                  fov.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar sb, int p, boolean user) {
+                          fovLabel.setText("FOV: " + (60 + p));
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar sb) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar sb) {
+                      }
+                  });
+                  content.addView(fov, mw(0));
+
+                  addPair(L.t("ZAPISZ", "SAVE"), v -> {
+                      String n = name.getText().toString()
+                          .replace("\"", "").replace(";", "").replace("\\", "")
+                          .replace("\n", " ").trim();
+                      SharedPreferences.Editor ed = sp.edit();
+                      if (n.isEmpty()) {
+                          ed.remove("name");
+                      } else {
+                          ed.putString("name", n);
+                      }
+                      ed.putInt("fps", fpsVals[fps.getSelectedItemPosition()]);
+                      ed.putInt("vm", vm.getSelectedItemPosition() == 1 ? 2 : 1);
+                      ed.putFloat("sens", 1f + sens.getProgress() * 0.5f);
+                      ed.putInt("fov", 60 + fov.getProgress());
+                      ed.apply();
+                      Toast.makeText(this, L.t("Zapisano. Zadziała od następnego uruchomienia gry.", "Saved. Applies from the next game launch."),
+                          Toast.LENGTH_LONG).show();
+                  }, L.t("PRZYWRÓĆ", "RESET"), v -> {
+                      sp.edit().remove("name").remove("fps").remove("vm").remove("sens").remove("fov").apply();
+                      Toast.makeText(this, L.t("Przywrócono domyślne (FPS 60, reszta z gry).", "Defaults restored (FPS 60, the rest from the game)."),
+                          Toast.LENGTH_LONG).show();
+                      renderTab();
+                  });
+              }
+
+              // ------------------------------------------------------------------ zakladka PLIKI
+
+              private void appendPakList(StringBuilder sb, File dir, boolean baseSet) {
+                  File[] fs = dir.listFiles();
+                  if (fs != null) Arrays.sort(fs);
+
+                  if (baseSet) {
+                      for (int i = 0; i <= 8; i++) {
+                          File f = new File(dir, "pak" + i + ".pk3");
+                          if (f.exists() && f.length() > 0) {
+                              sb.append("  ").append(f.getName()).append("  ").append(f.length() / 1048576).append(" MB\n");
+                          }
+                      }
+                  }
+                  if (fs != null) {
+                      for (File f : fs) {
+                          String n = f.getName();
+                          if (!n.endsWith(".pk3")) continue;
+                          if (baseSet && n.matches("pak[0-8]\\.pk3")) continue;
+                          sb.append("  ").append(n).append("  ").append(f.length() / 1048576).append(" MB\n");
+                      }
+                  }
+              }
+
+              private void buildFilesTab() {
+                  File base = new File(dataDir(this), "baseq3");
+                  base.mkdirs();
+
+                  addSection(L.t("Pliki gry", "Game files"));
+
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(L.t("Folder gry:\n", "Game folder:\n")).append(dataDir(this).getAbsolutePath()).append("\n\n");
+                  sb.append("baseq3  (").append(countPk3(base)).append(" pk3)\n");
+                  appendPakList(sb, base, true);
+                  sb.append("\nTeam Arena  (").append(TA_DIR).append(")\n");
+                  File ta = new File(dataDir(this), TA_DIR);
+                  if (countPk3(ta) == 0) {
+                      sb.append("  ").append(L.t("(brak plików)", "(no files)")).append("\n");
+                  } else {
+                      appendPakList(sb, ta, false);
+                  }
+                  addText(sb.toString(), 12, true);
+
+                  addButton(L.t("KOPIUJ PLIKI GRY (PAK0-PAK8)", "COPY GAME FILES (PAK0-PAK8)"), true, v -> pickPk3());
+                  addButton(L.t("KOPIUJ PLIKI TEAM ARENA", "COPY TEAM ARENA FILES"), false, v -> pickTaPk3());
+                  addText(L.t("Team Arena: wybierz pliki z folderu missionpack (pak0.pk3 itd.). Pliki Quake 3 w baseq3 też są potrzebne.",
+                              "Team Arena: pick the files from the missionpack folder (pak0.pk3 etc.). The Quake 3 files in baseq3 are required too."), 11, true);
+
+                  addSection(L.t("Mody", "Mods"));
+                  addPair(L.t("DODAJ MODA (FOLDER)", "ADD MOD (FOLDER)"), v -> pickModFolder(),
+                      L.t("DODAJ MODA (PK3)", "ADD MOD (PK3)"), v -> pickModPk3());
+                  addText(L.t("Folder: wybierz folder moda (np. cpma, osp). Możesz też wskazać folder z kilkoma modami, każdy zostanie dodany osobno.",
+                              "Folder: pick a mod folder (e.g. cpma, osp). You can also pick a folder holding several mods, each is added separately."), 11, true);
+
+                  addSection(L.t("Konfiguracja", "Configuration"));
+                  addPair(L.t("EDYTUJ CFG", "EDIT CFG"), v -> editCfg(),
+                      L.t("EKSPORT CFG", "EXPORT CFG"), v -> exportCfgDialog());
               }
 
               private void pickPk3() {
+                  if (!idle()) return;
                   Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                   i.addCategory(Intent.CATEGORY_OPENABLE);
                   i.setType("*/*");
@@ -737,8 +1574,40 @@ jobs:
                   startActivityForResult(i, REQ_PICK_PK3);
               }
 
+              private void pickTaPk3() {
+                  if (!idle()) return;
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ_PICK_TA);
+              }
+
+              private void pickModPk3() {
+                  if (!idle()) return;
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ_PICK_MODPK3);
+              }
+
               private void pickModFolder() {
+                  if (!idle()) return;
                   startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_MOD);
+              }
+
+              private ArrayList<Uri> uriList(Intent data) {
+                  ArrayList<Uri> uris = new ArrayList<>();
+                  ClipData cd = data.getClipData();
+                  if (cd != null) {
+                      for (int i = 0; i < cd.getItemCount(); i++) {
+                          uris.add(cd.getItemAt(i).getUri());
+                      }
+                  } else if (data.getData() != null) {
+                      uris.add(data.getData());
+                  }
+                  return uris;
               }
 
               @Override
@@ -747,34 +1616,53 @@ jobs:
                   if (res != RESULT_OK || data == null) return;
 
                   if (req == REQ_PICK_PK3) {
-                      ArrayList<Uri> uris = new ArrayList<>();
-                      ClipData cd = data.getClipData();
-                      if (cd != null) {
-                          for (int i = 0; i < cd.getItemCount(); i++) {
-                              uris.add(cd.getItemAt(i).getUri());
-                          }
-                      } else if (data.getData() != null) {
-                          uris.add(data.getData());
-                      }
-                      if (!uris.isEmpty()) copyFiles(uris, "baseq3");
+                      ArrayList<Uri> uris = uriList(data);
+                      if (!uris.isEmpty()) copyFiles(uris, "baseq3", null);
+                  } else if (req == REQ_PICK_TA) {
+                      ArrayList<Uri> uris = uriList(data);
+                      if (!uris.isEmpty()) copyFiles(uris, TA_DIR, TA_DIR);
+                  } else if (req == REQ_PICK_MODPK3) {
+                      pendingModPk3 = uriList(data);
+                      if (!pendingModPk3.isEmpty()) askModName(pendingModPk3);
                   } else if (req == REQ_PICK_SKIN) {
-                      ArrayList<Uri> uris = new ArrayList<>();
-                      ClipData cd = data.getClipData();
-                      if (cd != null) {
-                          for (int i = 0; i < cd.getItemCount(); i++) {
-                              uris.add(cd.getItemAt(i).getUri());
-                          }
-                      } else if (data.getData() != null) {
-                          uris.add(data.getData());
-                      }
-                      if (!uris.isEmpty()) copyFiles(uris, "skin");
+                      ArrayList<Uri> uris = uriList(data);
+                      if (!uris.isEmpty()) copyFiles(uris, "skin", null);
                   } else if (req == REQ_PICK_MOD) {
                       Uri tree = data.getData();
-                      if (tree != null) copyModTree(tree);
+                      if (tree != null) importModFolder(tree);
                   } else if (req == REQ_EXPORT_CFG) {
                       Uri tree = data.getData();
                       if (tree != null) exportCfgTo(tree);
                   }
+              }
+
+              private static String cleanName(String n) {
+                  if (n == null) return "";
+                  String s = n.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
+                  while (s.startsWith(".")) s = s.substring(1);
+                  return s;
+              }
+
+              private void askModName(final ArrayList<Uri> uris) {
+                  LinearLayout box = dialogBox();
+                  final EditText name = dialogEdit(L.t("Nazwa folderu moda (np. cpma)", "Mod folder name (e.g. cpma)"));
+                  box.addView(name);
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(L.t("Nazwa moda", "Mod name"))
+                      .setMessage(L.t("Pliki pk3 trafią do folderu o tej nazwie. Użyj nazwy takiej jak w grze (fs_game), np. cpma albo osp.",
+                                      "The pk3 files go into a folder with this name. Use the in-game name (fs_game), e.g. cpma or osp."))
+                      .setView(box)
+                      .setPositiveButton("OK", (d, w) -> {
+                          String n = cleanName(name.getText().toString().trim());
+                          if (n.isEmpty() || n.equals("baseq3") || n.equals("skin") || n.equals(TA_DIR)) {
+                              Toast.makeText(this, L.t("Nieprawidłowa nazwa moda", "Invalid mod name"), Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          copyFiles(uris, n, n);
+                      })
+                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
+                      .show();
               }
 
               private String nameOf(Uri u) {
@@ -815,7 +1703,8 @@ jobs:
                   }
               }
 
-              private void copyFiles(final ArrayList<Uri> uris, final String sub) {
+              // selectAfter: jesli != null, po skopiowaniu ta gra/mod zostaje wybrana
+              private void copyFiles(final ArrayList<Uri> uris, final String sub, final String selectAfter) {
                   busy = true;
                   refresh(L.t("Kopiuję...", "Copying..."));
 
@@ -849,49 +1738,142 @@ jobs:
                       final String res = result;
                       runOnUiThread(() -> {
                           busy = false;
+                          if (selectAfter != null) {
+                              selectedMod = selectAfter;
+                              saveMod();
+                          }
+                          if ("skin".equals(sub)) applyBackground();
                           refresh(res);
-                          applyTheme();
                       });
                   }).start();
               }
 
-              private void copyModTree(final Uri tree) {
+              // ----- import folderu moda
+
+              private String docName(Uri tree, String docId) {
+                  Cursor c = null;
+                  try {
+                      Uri u = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+                      c = getContentResolver().query(u,
+                          new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
+                      if (c != null && c.moveToFirst()) return c.getString(0);
+                  } catch (Exception e) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return null;
+              }
+
+              // zwraca liste {id, nazwa, mime}
+              private List<String[]> listChildren(Uri tree, String parentId) {
+                  List<String[]> out = new ArrayList<>();
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+                  Cursor c = getContentResolver().query(children,
+                      new String[] {
+                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                          DocumentsContract.Document.COLUMN_MIME_TYPE
+                      }, null, null, null);
+                  if (c == null) return out;
+                  try {
+                      while (c.moveToNext()) {
+                          String id = c.getString(0);
+                          String name = c.getString(1);
+                          if (id == null || name == null) continue;
+                          out.add(new String[] { id, name, c.getString(2) });
+                      }
+                  } finally {
+                      c.close();
+                  }
+                  return out;
+              }
+
+              private static boolean isDir(String[] k) {
+                  return DocumentsContract.Document.MIME_TYPE_DIR.equals(k[2]);
+              }
+
+              private static boolean isPk3(String[] k) {
+                  return !isDir(k) && k[1].toLowerCase(Locale.ROOT).endsWith(".pk3");
+              }
+
+              private boolean hasPk3Inside(Uri tree, String dirId) {
+                  for (String[] k : listChildren(tree, dirId)) {
+                      if (isPk3(k)) return true;
+                  }
+                  return false;
+              }
+
+              private void importModFolder(final Uri tree) {
                   busy = true;
                   refresh(L.t("Skanuję folder moda...", "Scanning mod folder..."));
 
                   new Thread(() -> {
                       String result;
-                      String folder = "";
 
                       try {
-                          String docId = DocumentsContract.getTreeDocumentId(tree);
+                          String rootId = DocumentsContract.getTreeDocumentId(tree);
 
-                          // "primary:Download/sonora/osp" -> "osp"
-                          folder = docId;
-                          int c = folder.lastIndexOf(':');
-                          if (c >= 0) folder = folder.substring(c + 1);
-                          int s = folder.lastIndexOf('/');
-                          if (s >= 0) folder = folder.substring(s + 1);
-                          folder = folder.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
-
-                          if (folder.isEmpty()) {
+                          // nazwa folderu z systemu plikow; samo id bywa bezuzyteczne (np. "msf:1234")
+                          String rootName = cleanName(docName(tree, rootId));
+                          if (rootName.isEmpty()) {
+                              String t = rootId;
+                              int c = t.lastIndexOf(':');
+                              if (c >= 0) t = t.substring(c + 1);
+                              int s = t.lastIndexOf('/');
+                              if (s >= 0) t = t.substring(s + 1);
+                              rootName = cleanName(t);
+                          }
+                          if (rootName.isEmpty()) {
                               throw new Exception(L.t("Wybierz folder moda, a nie cały magazyn.", "Pick the mod folder, not the whole storage."));
                           }
-                          if (folder.equals("baseq3")) {
+                          if (rootName.equals("baseq3")) {
                               throw new Exception(L.t("To jest baseq3. Pliki pk3 gry kopiuj przyciskiem Kopiuj pliki gry.", "This is baseq3. Copy the game pk3 files with the Copy game files button."));
                           }
 
-                          File dest = new File(dataDir(this), folder);
-                          dest.mkdirs();
+                          List<String[]> kids = listChildren(tree, rootId);
+                          boolean direct = false;
+                          List<String[]> subMods = new ArrayList<>();
+                          for (String[] k : kids) {
+                              if (isPk3(k)) direct = true;
+                          }
+                          if (!direct) {
+                              for (String[] k : kids) {
+                                  if (isDir(k) && hasPk3Inside(tree, k[0])) subMods.add(k);
+                              }
+                          }
 
-                          long[] cnt = new long[2]; // [0] bytes, [1] files
-                          copyTree(tree, docId, dest, folder, cnt);
+                          long[] cnt = new long[2]; // [0] bajty, [1] pliki
+                          StringBuilder names = new StringBuilder();
+                          String lastMod = null;
 
-                          selectedMod = folder;
-                          saveMod();
+                          if (subMods.isEmpty()) {
+                              // jeden mod: wybrany folder
+                              File dest = new File(dataDir(this), rootName);
+                              dest.mkdirs();
+                              copyTree(tree, rootId, dest, rootName, cnt);
+                              names.append(rootName);
+                              if (!rootName.equals("skin")) lastMod = rootName;
+                          } else {
+                              // wybrany folder zawiera kilka modow: kazdy trafia do osobnego folderu
+                              for (String[] k : subMods) {
+                                  String mn = cleanName(k[1]);
+                                  if (mn.isEmpty() || mn.equals("skin")) continue;
+                                  File dest = new File(dataDir(this), mn);
+                                  dest.mkdirs();
+                                  copyTree(tree, k[0], dest, mn, cnt);
+                                  if (names.length() > 0) names.append(", ");
+                                  names.append(mn);
+                                  if (!mn.equals("baseq3")) lastMod = mn;
+                              }
+                          }
 
-                          result = L.t("Mod \"" + folder + "\" skopiowany.\nPlików: ", "Mod \"" + folder + "\" copied.\nFiles: ") + cnt[1]
-                              + "  (" + (cnt[0] >> 20) + " MB)";
+                          if (lastMod != null) {
+                              selectedMod = lastMod;
+                              saveMod();
+                          }
+
+                          result = L.t("Dodano: ", "Added: ") + names
+                              + L.t("\nPlików: ", "\nFiles: ") + cnt[1] + "  (" + (cnt[0] >> 20) + " MB)";
                       } catch (Exception e) {
                           result = L.t("Błąd kopiowania moda: ", "Mod copy error: ") + e.getMessage();
                       }
@@ -900,47 +1882,26 @@ jobs:
                       runOnUiThread(() -> {
                           busy = false;
                           refresh(res);
-                          refreshMods();
                       });
                   }).start();
               }
 
               private void copyTree(Uri tree, String parentDocId, File destDir,
                                     String modName, long[] cnt) throws Exception {
-                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId);
+                  for (String[] k : listChildren(tree, parentDocId)) {
+                      // Linux is case sensitive: lower-case everything
+                      String lname = k[1].toLowerCase(Locale.ROOT);
 
-                  Cursor c = getContentResolver().query(children,
-                      new String[] {
-                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                          DocumentsContract.Document.COLUMN_MIME_TYPE
-                      }, null, null, null);
-
-                  if (c == null) return;
-
-                  try {
-                      while (c.moveToNext()) {
-                          String id = c.getString(0);
-                          String name = c.getString(1);
-                          String mime = c.getString(2);
-                          if (id == null || name == null) continue;
-
-                          // Linux is case sensitive: lower-case everything
-                          String lname = name.toLowerCase(Locale.ROOT);
-
-                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                              File sub = new File(destDir, lname);
-                              sub.mkdirs();
-                              copyTree(tree, id, sub, modName, cnt);
-                          } else {
-                              Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, id);
-                              copyStream(doc, new File(destDir, lname),
-                                  "Mod: " + modName + L.t("\nPlik ", "\nFile ") + (cnt[1] + 1) + ": " + lname, cnt);
-                              cnt[1]++;
-                          }
+                      if (isDir(k)) {
+                          File sub = new File(destDir, lname);
+                          sub.mkdirs();
+                          copyTree(tree, k[0], sub, modName, cnt);
+                      } else {
+                          Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, k[0]);
+                          copyStream(doc, new File(destDir, lname),
+                              "Mod: " + modName + L.t("\nPlik ", "\nFile ") + (cnt[1] + 1) + ": " + lname, cnt);
+                          cnt[1]++;
                       }
-                  } finally {
-                      c.close();
                   }
               }
 
@@ -981,52 +1942,10 @@ jobs:
                       .show();
               }
 
-              // ------------------------------------------------------------ jezyk i "o projekcie"
-
-              private void languageDialog(final boolean cancelable) {
-                  final boolean wasEn = L.en();
-                  String[] items = { "Polski", "English" };
-                  new AlertDialog.Builder(this)
-                      .setTitle("Język / Language")
-                      .setCancelable(cancelable)
-                      .setItems(items, (d, which) -> {
-                          boolean en = (which == 1);
-                          if (!L.chosen(this) || en != wasEn) {
-                              L.set(this, en);
-                              recreate();
-                          }
-                      })
-                      .show();
-              }
-
-              private void showAbout() {
-                  // pokazywane tylko raz
-                  getSharedPreferences("q3", MODE_PRIVATE).edit().putBoolean("about_shown", true).apply();
-
-                  String msg = L.t(
-                      "Quake III Arena na Androida.\n\n"
-                      + "Nieoficjalny port silnika Quake3e (SDL2 + renderer Vulkan) ze sterowaniem dotykowym: "
-                      + "własny układ przycisków, skórki PNG, lista serwerów, wybór moda i edycja plików cfg.\n\n"
-                      + "Aplikacja nie zawiera plików gry. Skopiuj własne pak0-pak8.pk3 przyciskiem "
-                      + "\"Kopiuj pliki gry\".\n\n"
-                      + "Ten komunikat pojawia się tylko przy pierwszym uruchomieniu.",
-                      "Quake III Arena for Android.\n\n"
-                      + "An unofficial port of the Quake3e engine (SDL2 + Vulkan renderer) with touch controls: "
-                      + "customizable button layout, PNG skins, server list, mod selection and cfg editing.\n\n"
-                      + "The app does not include the game files. Copy your own pak0-pak8.pk3 with the "
-                      + "\"Copy game files\" button.\n\n"
-                      + "This message is shown only on the first launch.");
-
-                  new AlertDialog.Builder(this)
-                      .setTitle(L.t("O projekcie", "About this project"))
-                      .setMessage(msg)
-                      .setPositiveButton("OK", null)
-                      .show();
-              }
-
               // ------------------------------------------------------------ eksport cfg na urzadzenie
 
               private void exportCfgDialog() {
+                  if (!idle()) return;
                   String msg = L.t(
                       "Pliki cfg (np. q3config.cfg, autoexec.cfg) zostaną skopiowane z folderu aplikacji "
                       + "do wybranego folderu w pamięci telefonu, do podfolderu quake3e-cfg.\n\n"
@@ -1048,19 +1967,8 @@ jobs:
 
               // zwraca id dokumentu potomka o danej nazwie albo null
               private String findChild(Uri tree, String parentId, String name) {
-                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
-                  Cursor c = getContentResolver().query(children,
-                      new String[] {
-                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                          DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                      }, null, null, null);
-                  if (c == null) return null;
-                  try {
-                      while (c.moveToNext()) {
-                          if (name.equals(c.getString(1))) return c.getString(0);
-                      }
-                  } finally {
-                      c.close();
+                  for (String[] k : listChildren(tree, parentId)) {
+                      if (name.equals(k[1])) return k[0];
                   }
                   return null;
               }
@@ -1160,103 +2068,64 @@ jobs:
                       runOnUiThread(() -> {
                           busy = false;
                           refresh(res);
-                          applyTheme();
                       });
                   }).start();
               }
 
-              // ------------------------------------------------------------ skorka i motyw
+              // ------------------------------------------------------------------ zakladka WIECEJ
 
-              private GradientDrawable rect(int color) {
-                  GradientDrawable g = new GradientDrawable();
-                  g.setColor(color);
-                  g.setCornerRadius(dp(10));
-                  return g;
+              private void buildMoreTab() {
+                  addSection(L.t("Wygląd i język", "Look and language"));
+                  addPair(L.t("MOTYW: ", "THEME: ") + themeName().toUpperCase(Locale.ROOT), v -> {
+                      theme = (theme + 1) % 3;
+                      getSharedPreferences("q3", MODE_PRIVATE).edit().putInt("theme", theme).apply();
+                      applyTheme();
+                  }, L.t("JĘZYK: POLSKI", "LANGUAGE: ENGLISH"), v -> languageDialog(true));
+                  addButton(L.t("SKÓRKA STEROWANIA (PNG)", "CONTROL SKIN (PNG)"), false, v -> skinMenu());
+
+                  addSection(L.t("Diagnostyka", "Diagnostics"));
+                  final Button logBtn = addButton(L.t("WYŚLIJ LOGI", "SEND LOGS"), false, null);
+                  logBtn.setOnClickListener(v -> shareLogs(logBtn));
+                  addButton(L.t("O PROJEKCIE", "ABOUT"), false, v -> showAbout());
               }
 
-              private GradientDrawable bevel(int top, int bottom, int stroke) {
-                  GradientDrawable g = new GradientDrawable(
-                      GradientDrawable.Orientation.TOP_BOTTOM, new int[] { top, bottom });
-                  g.setCornerRadius(dp(3));
-                  g.setStroke(dp(2), stroke);
-                  return g;
+              private void languageDialog(final boolean cancelable) {
+                  final boolean wasEn = L.en();
+                  String[] items = { "Polski", "English" };
+                  new AlertDialog.Builder(this)
+                      .setTitle("Język / Language")
+                      .setCancelable(cancelable)
+                      .setItems(items, (d, which) -> {
+                          boolean en = (which == 1);
+                          if (!L.chosen(this) || en != wasEn) {
+                              L.set(this, en);
+                              recreate();
+                          }
+                      })
+                      .show();
               }
 
-              private static int shade(int c, float f) {
-                  int r = Math.min(255, (int) (Color.red(c) * f));
-                  int g = Math.min(255, (int) (Color.green(c) * f));
-                  int b = Math.min(255, (int) (Color.blue(c) * f));
-                  return Color.rgb(r, g, b);
-              }
+              private void showAbout() {
+                  // pierwszy raz pokazywane automatycznie, potem tylko na zadanie
+                  getSharedPreferences("q3", MODE_PRIVATE).edit().putBoolean("about_shown", true).apply();
 
-              // styl "Quake": kanciaste, metaliczne przyciski z kolorową ramką, GRAJ w kolorze akcentu
-              private void styleButton(Button b) {
-                  int acc = T_ACC[theme];
-                  boolean primary = (b == btnPlay);
+                  String msg = L.t(
+                      "Quake III Arena na Androida.\n\n"
+                      + "Nieoficjalny port silnika Quake3e (SDL2 + renderer Vulkan) ze sterowaniem dotykowym: "
+                      + "własny układ przycisków, skórki PNG, lista serwerów, Team Arena, mody i edycja plików cfg.\n\n"
+                      + "Aplikacja nie zawiera plików gry. Skopiuj własne pak0-pak8.pk3 w zakładce PLIKI.\n\n"
+                      + "Ten komunikat pojawia się automatycznie tylko przy pierwszym uruchomieniu.",
+                      "Quake III Arena for Android.\n\n"
+                      + "An unofficial port of the Quake3e engine (SDL2 + Vulkan renderer) with touch controls: "
+                      + "customizable button layout, PNG skins, server list, Team Arena, mods and cfg editing.\n\n"
+                      + "The app does not include the game files. Copy your own pak0-pak8.pk3 in the FILES tab.\n\n"
+                      + "This message is shown automatically only on the first launch.");
 
-                  int top = primary ? acc : T_BTN_TOP[theme];
-                  int bot = primary ? shade(acc, 0.55f) : T_BTN_BOT[theme];
-                  int stroke = primary ? shade(acc, 1.35f) : acc;
-                  int txt = primary ? 0xFFFFFFFF : T_BTN_TEXT[theme];
-
-                  StateListDrawable sl = new StateListDrawable();
-                  sl.addState(new int[] { -android.R.attr.state_enabled },
-                      bevel(0x33808080, 0x33808080, 0x44808080));
-                  sl.addState(new int[] { android.R.attr.state_pressed },
-                      bevel(shade(acc, 1.15f), shade(acc, 0.7f), 0xFFFFFFFF));
-                  sl.addState(new int[] {}, bevel(top, bot, stroke));
-
-                  b.setBackground(sl);
-                  b.setTextColor(new ColorStateList(
-                      new int[][] { new int[] { -android.R.attr.state_enabled }, new int[] {} },
-                      new int[] { (txt & 0x00FFFFFF) | 0x66000000, txt }));
-                  b.setTypeface(Typeface.DEFAULT_BOLD);
-                  b.setAllCaps(true);
-                  b.setLetterSpacing(0.05f);
-                  b.setStateListAnimator(null);
-                  b.setPadding(dp(12), dp(8), dp(12), dp(8));
-              }
-
-              private Bitmap loadBackground() {
-                  try {
-                      File f = new File(new File(dataDir(this), "skin"), "background.png");
-                      BitmapFactory.Options o = new BitmapFactory.Options();
-                      if (f.exists()) {
-                          o.inJustDecodeBounds = true;
-                          BitmapFactory.decodeFile(f.getAbsolutePath(), o);
-                          int s = 1;
-                          while (Math.max(o.outWidth, o.outHeight) / s > 1600) s *= 2;
-                          o.inJustDecodeBounds = false;
-                          o.inSampleSize = s;
-                          return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
-                      }
-                      return BitmapFactory.decodeStream(getAssets().open("skin/background.png"));
-                  } catch (Exception e) {
-                      return null;
-                  }
-              }
-
-              private void applyTheme() {
-                  int bg = T_BG[theme];
-                  int tx = T_TEXT[theme];
-
-                  Bitmap img = (theme == 2) ? null : loadBackground();
-                  if (img != null) {
-                      scroll.setBackground(new BitmapDrawable(getResources(), img));
-                  } else {
-                      scroll.setBackgroundColor(bg);
-                  }
-
-                  status.setTextColor(tx);
-                  modLabel.setTextColor(tx);
-                  titleView.setTextColor(T_ACC[theme]);
-                  for (Button b : allButtons) styleButton(b);
-                  btnTheme.setText(L.t("Motyw: ", "Theme: ") + themeName());
-
-                  getWindow().setStatusBarColor(bg);
-                  getWindow().setNavigationBarColor(bg);
-
-                  refreshMods();
+                  new AlertDialog.Builder(this)
+                      .setTitle(L.t("O projekcie", "About this project"))
+                      .setMessage(msg)
+                      .setPositiveButton("OK", null)
+                      .show();
               }
 
               private void skinMenu() {
@@ -1280,6 +2149,7 @@ jobs:
               }
 
               private void pickSkin() {
+                  if (!idle()) return;
                   Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                   i.addCategory(Intent.CATEGORY_OPENABLE);
                   i.setType("image/*");
@@ -1295,8 +2165,8 @@ jobs:
                           if (f.delete()) n++;
                       }
                   }
+                  applyBackground();
                   refresh(L.t("Usunięto plików skórki: ", "Skin files removed: ") + n);
-                  applyTheme();
               }
 
               private void showSkinHelp() {
@@ -1332,16 +2202,18 @@ jobs:
                       .show();
               }
 
-              // ------------------------------------------------- start gry, serwery, ustawienia
-
-              private boolean hasPak0() {
-                  File f = new File(dataDir(this), "baseq3/pak0.pk3");
-                  return f.exists() && f.length() > 0;
-              }
+              // ------------------------------------------------- start gry, logi
 
               private void launchGame(String connect) {
                   if (!hasPak0()) {
                       Toast.makeText(this, L.t("Brak pak0.pk3. Skopiuj pliki gry.", "pak0.pk3 missing. Copy the game files."), Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  if (TA_DIR.equals(selectedMod) && !hasTa()) {
+                      Toast.makeText(this,
+                          L.t("Brak plików Team Arena (missionpack/pak0.pk3). Dodaj je w zakładce PLIKI.",
+                              "Team Arena files missing (missionpack/pak0.pk3). Add them in the FILES tab."),
+                          Toast.LENGTH_LONG).show();
                       return;
                   }
 
@@ -1363,321 +2235,6 @@ jobs:
                   if (!selectedMod.isEmpty()) i.putExtra("mod", selectedMod);
                   if (connect != null) i.putExtra("connect", connect);
                   startActivity(i);
-              }
-
-              private static String enc(String s) {
-                  return s.replace("%", "%25").replace(";", "%3B").replace("|", "%7C");
-              }
-
-              private static String dec(String s) {
-                  return s.replace("%7C", "|").replace("%3B", ";").replace("%25", "%");
-              }
-
-              private static boolean validAddr(String a) {
-                  return a.matches("[A-Za-z0-9.:_\\-\\[\\]]{1,100}");
-              }
-
-              private List<String[]> loadServers() {
-                  List<String[]> out = new ArrayList<>();
-                  String s = getSharedPreferences("q3", MODE_PRIVATE).getString("servers", "");
-                  for (String e : s.split(";")) {
-                      if (e.isEmpty()) continue;
-                      String[] p = e.split("\\|");
-                      if (p.length >= 2) out.add(new String[] { dec(p[0]), dec(p[1]) });
-                  }
-                  return out;
-              }
-
-              private void saveServers(List<String[]> list) {
-                  StringBuilder sb = new StringBuilder();
-                  for (String[] s : list) {
-                      if (sb.length() > 0) sb.append(';');
-                      sb.append(enc(s[0])).append('|').append(enc(s[1]));
-                  }
-                  getSharedPreferences("q3", MODE_PRIVATE).edit().putString("servers", sb.toString()).apply();
-              }
-
-              private void serversDialog() {
-                  final List<String[]> list = loadServers();
-                  final List<String> items = new ArrayList<>();
-                  for (String[] s : list) items.add(s[0] + "  (" + s[1] + ")");
-                  items.add(L.t("+ Dodaj serwer...", "+ Add server..."));
-                  items.add(L.t("Połącz z innym IP...", "Connect to another IP..."));
-
-                  final AlertDialog dlg = new AlertDialog.Builder(this)
-                      .setTitle(L.t("Serwery: dotknij, aby połączyć (przytrzymaj = opcje)", "Servers: tap to connect (long press = options)"))
-                      .setItems(items.toArray(new String[0]), (d, which) -> {
-                          if (which < list.size()) {
-                              launchGame(list.get(which)[1]);
-                          } else if (which == list.size()) {
-                              editServerDialog(-1);
-                          } else {
-                              quickConnectDialog();
-                          }
-                      })
-                      .create();
-                  dlg.show();
-
-                  dlg.getListView().setOnItemLongClickListener((parent, view, pos, id) -> {
-                      if (pos < list.size()) {
-                          dlg.dismiss();
-                          serverOptions(pos);
-                          return true;
-                      }
-                      return false;
-                  });
-              }
-
-              private void serverOptions(final int pos) {
-                  final List<String[]> list = loadServers();
-                  if (pos >= list.size()) return;
-
-                  String[] items = { L.t("Połącz", "Connect"), L.t("Edytuj", "Edit"), L.t("Usuń", "Delete") };
-                  new AlertDialog.Builder(this)
-                      .setTitle(list.get(pos)[0])
-                      .setItems(items, (d, which) -> {
-                          if (which == 0) {
-                              launchGame(list.get(pos)[1]);
-                          } else if (which == 1) {
-                              editServerDialog(pos);
-                          } else {
-                              list.remove(pos);
-                              saveServers(list);
-                              serversDialog();
-                          }
-                      })
-                      .show();
-              }
-
-              private LinearLayout dialogBox() {
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setPadding(dp(20), dp(8), dp(20), 0);
-                  return box;
-              }
-
-              private void editServerDialog(final int idx) {
-                  final List<String[]> list = loadServers();
-
-                  LinearLayout box = dialogBox();
-                  final EditText name = new EditText(this);
-                  name.setHint(L.t("Nazwa (np. Mój serwer)", "Name (e.g. My server)"));
-                  name.setSingleLine(true);
-                  final EditText addr = new EditText(this);
-                  addr.setHint(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
-                  addr.setSingleLine(true);
-
-                  if (idx >= 0 && idx < list.size()) {
-                      name.setText(list.get(idx)[0]);
-                      addr.setText(list.get(idx)[1]);
-                  }
-                  box.addView(name);
-                  box.addView(addr);
-
-                  new AlertDialog.Builder(this)
-                      .setTitle(idx >= 0 ? L.t("Edytuj serwer", "Edit server") : L.t("Dodaj serwer", "Add server"))
-                      .setView(box)
-                      .setPositiveButton(L.t("ZAPISZ", "SAVE"), (d, w) -> {
-                          String a = addr.getText().toString().trim();
-                          String n = name.getText().toString().trim();
-                          if (!validAddr(a)) {
-                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
-                              return;
-                          }
-                          if (n.isEmpty()) n = a;
-                          if (idx >= 0 && idx < list.size()) {
-                              list.set(idx, new String[] { n, a });
-                          } else {
-                              list.add(new String[] { n, a });
-                          }
-                          saveServers(list);
-                          serversDialog();
-                      })
-                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), (d, w) -> serversDialog())
-                      .show();
-              }
-
-              private void quickConnectDialog() {
-                  LinearLayout box = dialogBox();
-                  final EditText addr = new EditText(this);
-                  addr.setHint(L.t("Adres IP:port (np. 192.168.0.5:27960)", "IP address:port (e.g. 192.168.0.5:27960)"));
-                  addr.setSingleLine(true);
-                  box.addView(addr);
-
-                  new AlertDialog.Builder(this)
-                      .setTitle(L.t("Połącz z IP", "Connect to IP"))
-                      .setView(box)
-                      .setPositiveButton(L.t("POŁĄCZ", "CONNECT"), (d, w) -> {
-                          String a = addr.getText().toString().trim();
-                          if (!validAddr(a)) {
-                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
-                              return;
-                          }
-                          launchGame(a);
-                      })
-                      .setNeutralButton(L.t("ZAPISZ NA LIŚCIE", "SAVE TO LIST"), (d, w) -> {
-                          String a = addr.getText().toString().trim();
-                          if (!validAddr(a)) {
-                              Toast.makeText(this, L.t("Nieprawidłowy adres", "Invalid address"), Toast.LENGTH_LONG).show();
-                              return;
-                          }
-                          List<String[]> list = loadServers();
-                          list.add(new String[] { a, a });
-                          saveServers(list);
-                          serversDialog();
-                      })
-                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
-                      .show();
-              }
-
-              // odczyt wartości z q3config.cfg (linie: seta nazwa "wartosc")
-              private String readCfg(String cvar, String def) {
-                  File dir = new File(dataDir(this), selectedMod.isEmpty() ? "baseq3" : selectedMod);
-                  File f = new File(dir, "q3config.cfg");
-                  if (!f.exists()) f = new File(new File(dataDir(this), "baseq3"), "q3config.cfg");
-                  if (!f.exists()) return def;
-
-                  String t = tail(f, 200000);
-                  for (String line : t.split("\n")) {
-                      String l = line.trim();
-                      if (l.startsWith("seta " + cvar + " ")) {
-                          int a = l.indexOf('"');
-                          int b = l.lastIndexOf('"');
-                          if (a >= 0 && b > a) return l.substring(a + 1, b);
-                      }
-                  }
-                  return def;
-              }
-
-              private TextView dialogLabel(String text) {
-                  TextView t = new TextView(this);
-                  t.setText(text);
-                  t.setTextSize(14);
-                  t.setPadding(0, dp(12), 0, 0);
-                  return t;
-              }
-
-              private void settingsDialog() {
-                  final SharedPreferences sp = getSharedPreferences("q3", MODE_PRIVATE);
-
-                  LinearLayout box = dialogBox();
-
-                  box.addView(dialogLabel(L.t("Nick gracza", "Player name")));
-                  final EditText name = new EditText(this);
-                  name.setSingleLine(true);
-                  name.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
-                  String curName = sp.getString("name", null);
-                  if (curName == null) curName = readCfg("name", "UnnamedPlayer");
-                  name.setText(curName);
-                  box.addView(name);
-
-                  box.addView(dialogLabel(L.t("Limit FPS", "FPS limit")));
-                  final String[] fpsLabels = { "30", "45", "60", "90", "120", L.t("bez limitu", "unlimited") };
-                  final int[] fpsVals = { 30, 45, 60, 90, 120, 0 };
-                  final Spinner fps = new Spinner(this);
-                  ArrayAdapter<String> ad = new ArrayAdapter<>(this,
-                      android.R.layout.simple_spinner_item, fpsLabels);
-                  ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                  fps.setAdapter(ad);
-                  int curFps = sp.getInt("fps", 60);
-                  int sel = 2;
-                  for (int i = 0; i < fpsVals.length; i++) {
-                      if (fpsVals[i] == curFps) sel = i;
-                  }
-                  fps.setSelection(sel);
-                  box.addView(fps);
-
-                  final TextView sensLabel = dialogLabel("");
-                  final SeekBar sens = new SeekBar(this);
-                  sens.setMax(38);
-                  float curSens = sp.getFloat("sens", -1f);
-                  if (curSens <= 0) {
-                      try {
-                          curSens = Float.parseFloat(readCfg("sensitivity", "5"));
-                      } catch (Exception e) {
-                          curSens = 5f;
-                      }
-                  }
-                  int prog = Math.round((curSens - 1f) * 2f);
-                  sens.setProgress(Math.max(0, Math.min(38, prog)));
-                  sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + sens.getProgress() * 0.5f));
-                  sens.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      @Override
-                      public void onProgressChanged(SeekBar s, int p, boolean user) {
-                          sensLabel.setText(L.t("Czułość: ", "Sensitivity: ") + (1f + p * 0.5f));
-                      }
-
-                      @Override
-                      public void onStartTrackingTouch(SeekBar s) {
-                      }
-
-                      @Override
-                      public void onStopTrackingTouch(SeekBar s) {
-                      }
-                  });
-                  box.addView(sensLabel);
-                  box.addView(sens);
-
-                  final TextView fovLabel = dialogLabel("");
-                  final SeekBar fov = new SeekBar(this);
-                  fov.setMax(80);
-                  int curFov = sp.getInt("fov", -1);
-                  if (curFov <= 0) {
-                      try {
-                          curFov = Math.round(Float.parseFloat(readCfg("cg_fov", "90")));
-                      } catch (Exception e) {
-                          curFov = 90;
-                      }
-                  }
-                  fov.setProgress(Math.max(0, Math.min(80, curFov - 60)));
-                  fovLabel.setText("FOV: " + (60 + fov.getProgress()));
-                  fov.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      @Override
-                      public void onProgressChanged(SeekBar sb, int p, boolean user) {
-                          fovLabel.setText("FOV: " + (60 + p));
-                      }
-
-                      @Override
-                      public void onStartTrackingTouch(SeekBar sb) {
-                      }
-
-                      @Override
-                      public void onStopTrackingTouch(SeekBar sb) {
-                      }
-                  });
-                  box.addView(fovLabel);
-                  box.addView(fov);
-
-                  ScrollView sv = new ScrollView(this);
-                  sv.addView(box);
-
-                  new AlertDialog.Builder(this)
-                      .setTitle(L.t("Ustawienia gry", "Game settings"))
-                      .setView(sv)
-                      .setPositiveButton(L.t("ZAPISZ", "SAVE"), (d, w) -> {
-                          String n = name.getText().toString()
-                              .replace("\"", "").replace(";", "").replace("\\", "")
-                              .replace("\n", " ").trim();
-                          SharedPreferences.Editor ed = sp.edit();
-                          if (n.isEmpty()) {
-                              ed.remove("name");
-                          } else {
-                              ed.putString("name", n);
-                          }
-                          ed.putInt("fps", fpsVals[fps.getSelectedItemPosition()]);
-                          ed.putFloat("sens", 1f + sens.getProgress() * 0.5f);
-                          ed.putInt("fov", 60 + fov.getProgress());
-                          ed.apply();
-                          Toast.makeText(this, L.t("Zapisano. Zadziała od następnego uruchomienia gry.", "Saved. Applies from the next game launch."),
-                              Toast.LENGTH_LONG).show();
-                      })
-                      .setNeutralButton(L.t("PRZYWRÓĆ", "RESET"), (d, w) -> {
-                          sp.edit().remove("name").remove("fps").remove("sens").remove("fov").apply();
-                          Toast.makeText(this, L.t("Przywrócono domyślne (FPS 60, reszta z gry).", "Defaults restored (FPS 60, the rest from the game)."),
-                              Toast.LENGTH_LONG).show();
-                      })
-                      .setNegativeButton(L.t("ANULUJ", "CANCEL"), null)
-                      .show();
               }
 
               private static String tail(File f, int max) {
@@ -1715,8 +2272,8 @@ jobs:
                   }
               }
 
-              private void shareLogs() {
-                  btnLog.setEnabled(false);
+              private void shareLogs(final Button src) {
+                  src.setEnabled(false);
 
                   new Thread(() -> {
                       File d = dataDir(this);
@@ -1729,12 +2286,21 @@ jobs:
                       if (!q.exists()) q = new File(d, "qconsole.log");
                       sb.append(tail(q, 60000));
 
+                      // log moda / Team Arena, jesli gra byla uruchomiona z fs_game
+                      if (!selectedMod.isEmpty()) {
+                          File mq = new File(d, selectedMod + "/qconsole.log");
+                          if (mq.exists()) {
+                              sb.append("\n== ").append(selectedMod).append("/qconsole.log ==\n");
+                              sb.append(tail(mq, 60000));
+                          }
+                      }
+
                       sb.append("\n== logcat ==\n").append(logcat(50000));
 
                       final String text = sb.toString();
 
                       runOnUiThread(() -> {
-                          btnLog.setEnabled(true);
+                          src.setEnabled(true);
 
                           Intent s = new Intent(Intent.ACTION_SEND);
                           s.setType("text/plain");
@@ -2695,9 +3261,11 @@ jobs:
                   args.add("+set"); args.add("fs_homepath"); args.add(p);
                   args.add("+set"); args.add("logfile"); args.add("2");
                   args.add("+set"); args.add("developer"); args.add("1");
-                  args.add("+set"); args.add("vm_game"); args.add("1");
-                  args.add("+set"); args.add("vm_cgame"); args.add("1");
-                  args.add("+set"); args.add("vm_ui"); args.add("1");
+                  // 1 = interpreter (stabilny), 2 = JIT; wybierane w launcherze (Ustawienia)
+                  String vmMode = getSharedPreferences("q3", MODE_PRIVATE).getInt("vm", 1) == 2 ? "2" : "1";
+                  args.add("+set"); args.add("vm_game"); args.add(vmMode);
+                  args.add("+set"); args.add("vm_cgame"); args.add(vmMode);
+                  args.add("+set"); args.add("vm_ui"); args.add(vmMode);
                   args.add("+exec"); args.add("touch.cfg");
                   args.add("+exec"); args.add("launcher.cfg");
                   args.add("+exec"); args.add("autoexec.cfg");
